@@ -36,6 +36,10 @@ No game binaries, memory dumps, or logs are part of this repository — see
 
 ## Known-working configuration (lobby reached, 2026-12-11)
 
+Zero-env play is the default now (verified with no `AYODANCE_*`
+variables set — just launch via Faugus per above). The explicit
+diagnostic form that first reached the lobby:
+
 ```bash
 ./scripts/dev-run.sh /tmp/ayodance-shim-pin-clean3 \
   AYODANCE_FAKE_XIGN=1 AYODANCE_NETLOG=1 AYODANCE_STUBLIGHT=1 \
@@ -98,12 +102,24 @@ file). Undo with `--restore`:
 proxy into place. It refuses to run if the folder doesn't look like an
 AyoDance install.
 
-### 3. Play
+### 3. Play (Faugus — no command line per run)
 
-Launch the game through your usual launcher (Steam / Faugus / Lutris) and
-click **Start** on the patcher. Nothing else is required: the working fixes
-(XIGNCODE bypass, D3D9 repairs) are enabled by default with zero environment
-variables.
+1. In Faugus, **Add Game** (or edit the existing AyoDance entry):
+   - **Title:** anything, e.g. `Audition Ayodance`
+   - **Path:** `<AyoDance dir>/patcher.exe` — *not* `Audition.exe`
+     (the patcher supplies the `/T3ENTER` token the game needs)
+   - **Prefix:** a fresh/empty folder, e.g. `~/Faugus/Ayodance`
+   - **Runner:** the Proton you patched in step 1 (it appears in the
+     runner list from `~/.local/share/Steam/compatibilitytools.d/`)
+   - **Launch Arguments:** `PROTON_USE_WINED3D=1` — this is the only
+     variable needed; all AyoDance fixes are on by default
+2. Click **Play**, then **Start** on the patcher, and log in as usual.
+
+That's it — no `AYODANCE_*` variables, no terminal on game day. The two
+one-time terminal steps above are only needed once per Proton build /
+game install. (Manual equivalent of `install.sh` in a file manager:
+rename `TaskKeyHookWD.dll` → `TaskKeyHookWD_real.dll`, keep a copy as
+`TaskKeyHookWD.before.dll`, then copy the proxy in as `TaskKeyHookWD.dll`.)
 
 ### Uninstall / rollback
 
@@ -131,6 +147,8 @@ after it (same convention as the old `run.sh`). Key knobs:
 | `AYODANCE_NO_FAKE_XIGN` | unset | Disable the XIGNCODE3 bypass (real loader path; login will fail with error `0x57`) |
 | `AYODANCE_NETLOG=1` | off | Log send/recv payloads (hex) — noisy, for protocol work |
 | `AYODANCE_STUBLIGHT` / `AYODANCE_NO_STUBLIGHT` | on | Stub wined3d light/stateblock functions (post-login crash workaround) |
+| `AYODANCE_PINDEVICE` / `AYODANCE_NO_PINDEVICE` | on | Keep the D3D9 device alive across the login→lobby transition (lobby-critical) |
+| `AYODANCE_TRACE_D3D=1` | off | Verbose D3D lifecycle logging only; the watcher/hooks run regardless |
 | `AYODANCE_DECREF_ALWAYS=1` | off | Swallow device decrefs forever instead of startup-only |
 | `AYODANCE_SYNCCONNECT=1` | off | Debug: synchronous-connect shim (breaks the working native flow — leave off) |
 | `AYODANCE_UNWRAP=1` | off | Debug: log `pDevice` at D3DX texture calls |

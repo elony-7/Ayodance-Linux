@@ -2542,6 +2542,7 @@ static DWORD TraceNow(void)
 static void TraceLog(const char *what, void *self, DWORD a1, DWORD a2, DWORD res, DWORD caller)
 {
     char line[256];
+    if (!TraceEnabled()) return;
     char *p = line;
     if (g_trace_logged++ >= 600) return;
     p = Put(p, "AYODANCE_SHIM  trace ");
@@ -2611,10 +2612,8 @@ static unsigned WINAPI HookDevRelease(void *self)
 {
     static int pin = -1;
     unsigned r;
-    if (pin < 0) {
-        char flag[8];
-        pin = GetEnvironmentVariableA("AYODANCE_PINDEVICE", flag, sizeof(flag)) ? 1 : 0;
-    }
+    if (pin < 0)
+        pin = EnvDefaultOn("AYODANCE_PINDEVICE", "AYODANCE_NO_PINDEVICE") ? 1 : 0;
     if (pin && self && !IsBadReadPtr(self, 4)) {
         /* Keep the d3d9 device object alive across Audition's transition
          * release-to-zero: AddRef first so the forwarded Release never
@@ -2882,7 +2881,8 @@ static void InstallDeviceHooks(void *device)
 extern "C" void OnDeviceCreatedC(void *device)
 {
     DevTrack *d;
-    if (!TraceEnabled() || !device) return;
+    if (!device) return;
+    if (!TraceEnabled()) { InstallDeviceHooks(device); return; }
     d = FindDev(device, TRUE);
     if (d) {
         char line[192];
@@ -2960,9 +2960,11 @@ static int WINAPI HookW3dReset(void *dev, void *params)
 static DWORD WINAPI TracePoll(LPVOID lp)
 {
     DWORD last = 0;
-    unsigned i;
     (void)lp;
-    for (i = 0; i < 6000; i++) {
+    /* Runs for the process lifetime: without TRACE this thread is now the
+     * zero-env path that installs device hooks (pinning etc.) on first
+     * sighting of the genuine device; logging stays TRACE-gated. */
+    for (;;) {
         DWORD gdev = 0;
         if (!IsBadReadPtr((void *)(ULONG_PTR)0x03C33CF0, 4))
             gdev = *(DWORD *)(ULONG_PTR)0x03C33CF0;
@@ -2973,7 +2975,7 @@ static DWORD WINAPI TracePoll(LPVOID lp)
             q = PutHex(q, last);
             q = Put(q, " -> NULL (released)\n");
             *q = 0;
-            LogRaw(line);
+            if (TraceEnabled()) LogRaw(line);
             last = 0;
         }
         if (gdev && !IsBadReadPtr((void *)(ULONG_PTR)0x03C6AE40, 4) &&
@@ -2998,7 +3000,7 @@ static DWORD WINAPI TracePoll(LPVOID lp)
                         q = PutHex(q, off);
                         *q++ = '\n';
                         *q = 0;
-                        LogRaw(line);
+                        if (TraceEnabled()) LogRaw(line);
                         PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 2, (void *)HookDevRelease);
                         PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 16, (void *)HookDevReset);
                         PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 53, (void *)HookDevLightEnable);
@@ -3027,7 +3029,7 @@ static DWORD WINAPI TracePoll(LPVOID lp)
                             q = PutHex(q, (DWORD)(ULONG_PTR)copybase);
                             *q++ = '\n';
                             *q = 0;
-                            LogRaw(line);
+                            if (TraceEnabled()) LogRaw(line);
                             PatchVtableSlot(copybase, 2, (void *)HookDevRelease);
                             PatchVtableSlot(copybase, 16, (void *)HookDevReset);
                             PatchVtableSlot(copybase, 53, (void *)HookDevLightEnable);
@@ -3075,7 +3077,7 @@ static DWORD WINAPI TracePoll(LPVOID lp)
                         q = Put(q, fix_inner ? " -> fixing (AYODANCE_FIX_WRAPPER_INNER=1)\n"
                                              : " (log-only; overwrite disabled by default)\n");
                         *q = 0;
-                        LogRaw(line);
+                        if (TraceEnabled()) LogRaw(line);
                     }
                     if (fix_inner) *(DWORD *)(ULONG_PTR)wrap = gdev;
                 }
@@ -3093,7 +3095,7 @@ static DWORD WINAPI TracePoll(LPVOID lp)
             q = PutHex(q, d ? 1 : 0);
             *q++ = '\n';
             *q = 0;
-            LogRaw(line);
+            if (TraceEnabled()) LogRaw(line);
             InstallDeviceHooks((void *)(ULONG_PTR)gdev);
             last = gdev;
         }
@@ -3110,7 +3112,8 @@ static void InstallTraceHooks(void)
 
     if (done) return;
     done = TRUE;
-    if (!TraceEnabled()) return;
+    /* Device watcher + hooks install unconditionally (zero-env play);
+     * TRACE_D3D only turns on their logging. */
 
     /* wined3d export patching is opt-in (AYODANCE_TRACE_W3D=1): the builtin
      * relay-thunk entry does not present a plain (sb,dev) stack layout to
@@ -3136,7 +3139,7 @@ static void InstallTraceHooks(void)
         }
     }
     CreateThread(NULL, 0, TracePoll, NULL, 0, NULL);
-    LogRaw("AYODANCE_SHIM  trace hooks installed (device watcher; wined3d exports opt-in)\n");
+    LogRaw("AYODANCE_SHIM  device watcher installed (wined3d exports opt-in)\n");
 }
 
 static void InstallD3dxUnwrap(void)
