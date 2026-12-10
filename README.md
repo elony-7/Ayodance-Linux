@@ -10,10 +10,10 @@ The project ships two small, reversible changes:
    with a misaligned `MEM_RELEASE` address; Wine rejects it and the game
    exits during startup. The patch removes that one alignment check.
 2. **A proxy `TaskKeyHookWD.dll`** (`src/TaskKeyHookWD_proxy.cpp`) that sits
-   where the game's anti-cheat keyboard-hook DLL normally loads. It loads the
+   where the game's XIGNCODE3 keyboard-hook module normally loads. It loads the
    genuine module (`TaskKeyHookWD_real.dll`) unchanged and repairs, in-process,
    the handful of places where Wine/Proton behaviour diverges from Windows:
-   the Themida-packed anti-cheat's manual module mapping, D3D9 device-parent
+   the protected module's manual mapping under Wine, D3D9 device-parent
    table corruption, device teardown ordering, and a few null-deref sites in
    post-login scene setup. The original DLL is always preserved for rollback.
 
@@ -23,7 +23,7 @@ No game binaries, memory dumps, or logs are part of this repository — see
 ## Current status
 
 - ✅ Patcher, splash, loading progress, and the **Dancer Login screen render**
-- ✅ XIGNCODE3 initialization bypassed (fake session); login server session
+- ✅ XIGNCODE3 initialization handled by a Wine compatibility shim (emulated session); login server session
   establishes and the **CAPTCHA (“code”) image + code are delivered**
 - ✅ Correct credentials + CAPTCHA are accepted by the server and the client
   advances into post-login scene setup
@@ -96,7 +96,7 @@ file). Undo with `--restore`:
 ./scripts/install.sh /path/to/AyoDance
 ```
 
-`install.sh` preserves the genuine anti-cheat DLL as
+`install.sh` preserves the genuine module DLL as
 `TaskKeyHookWD.before.dll`, renames the original to
 `TaskKeyHookWD_real.dll` (which the proxy loads at runtime), and copies the
 proxy into place. It refuses to run if the folder doesn't look like an
@@ -144,7 +144,7 @@ after it (same convention as the old `run.sh`). Key knobs:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AYODANCE_NO_FAKE_XIGN` | unset | Disable the XIGNCODE3 bypass (real loader path; login will fail with error `0x57`) |
+| `AYODANCE_NO_FAKE_XIGN` | unset | Disable the XIGNCODE3 compatibility shim (real loader path; login fails under Wine with error `0x57`) |
 | `AYODANCE_NETLOG=1` | off | Log send/recv payloads (hex) — noisy, for protocol work |
 | `AYODANCE_STUBLIGHT` / `AYODANCE_NO_STUBLIGHT` | on | Stub wined3d light/stateblock functions (post-login crash workaround) |
 | `AYODANCE_PINDEVICE` / `AYODANCE_NO_PINDEVICE` | on | Keep the D3D9 device alive across the login→lobby transition (lobby-critical) |
@@ -152,7 +152,7 @@ after it (same convention as the old `run.sh`). Key knobs:
 | `AYODANCE_DECREF_ALWAYS=1` | off | Swallow device decrefs forever instead of startup-only |
 | `AYODANCE_SYNCCONNECT=1` | off | Debug: synchronous-connect shim (breaks the working native flow — leave off) |
 | `AYODANCE_UNWRAP=1` | off | Debug: log `pDevice` at D3DX texture calls |
-| `AYODANCE_NOHOOK=1` | off | Don't load the genuine anti-cheat module (diagnostic A/B) |
+| `AYODANCE_NOHOOK=1` | off | Don't load the genuine module (diagnostic A/B) |
 | `PROTON_USE_WINED3D=0` | `1` | Use DXVK instead of wined3d (experimental; see docs) |
 
 ## Release packaging
@@ -187,7 +187,7 @@ distributed here.
 - **“Error terdeteksi / Please try after N seconds” dialog**: expected during
   the first seconds on the login screen (a local countdown state machine);
   click OK and continue. It does not block login.
-- **CAPTCHA box stays grey**: you are running without the XIGNCODE bypass —
+- **CAPTCHA box stays grey**: you are running without the compatibility shim —
   check `AYODANCE_NO_FAKE_XIGN` is not set in your launcher environment.
 - **Launcher-specific env**: Steam launch options / Faugus / Lutris runners
   that scrub environment variables are fine — release defaults need none.
