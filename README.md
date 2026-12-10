@@ -27,10 +27,37 @@ No game binaries, memory dumps, or logs are part of this repository — see
   establishes and the **CAPTCHA (“code”) image + code are delivered**
 - ✅ Correct credentials + CAPTCHA are accepted by the server and the client
   advances into post-login scene setup
-- ⚠️ Post-login lobby/3D scene still crashes intermittently inside
-  wined3d/D3DX texture creation (active work — see docs)
+- ✅ **Lobby reached and stable in-session** (2026-12-11): after login the
+  client enters the lobby, renders, and stays connected with the packet
+  exchange flowing (see “Known-working configuration” below and
+  `docs/REVERSE_ENGINEERING.md` §11)
 - ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; long
   in-lobby sessions are still being verified
+
+## Known-working configuration (lobby reached, 2026-12-11)
+
+```bash
+./scripts/dev-run.sh /tmp/ayodance-shim-pin-clean3 \
+  AYODANCE_FAKE_XIGN=1 AYODANCE_NETLOG=1 AYODANCE_STUBLIGHT=1 \
+  AYODANCE_PINDEVICE=1 AYODANCE_TRACE_D3D=1
+# or simply:
+./scripts/run-known-good.sh
+```
+
+Click **Start** on the patcher, then log in (CAPTCHA as usual). Verified
+behaviour in that session: login screen → CAPTCHA → auth exchange →
+lobby renders and stays up; protocol packets keep flowing in-lobby
+(loopback exchange on both sockets). Notes:
+
+- `AYODANCE_PINDEVICE=1` keeps the D3D9 device object alive across the
+  login→lobby transition (Audition releases it to refcount 0 and reuses
+  the same object without recreating it).
+- During lobby texture creation the device-parent ops cell is repeatedly
+  overwritten with small texture dimensions; the in-process VEH repair
+  restores it (hundreds of times per session — expected, by design).
+- The `[[0x3C6AE40]+0]` wrapper overwrite and the wined3d apply/reset
+  export hooks are **off by default** (they caused the pre-lobby crashes);
+  see the docs §11 before enabling them.
 
 ## Prerequisites
 
