@@ -53,7 +53,8 @@ static BOOL EnvDefaultOn(const char *on_name, const char *off_name)
     char flag[8];
     char off_mangled[64];
     unsigned i;
-    if (GetEnvironmentVariableA(on_name, flag, sizeof(flag))) return TRUE;
+    if (GetEnvironmentVariableA(on_name, flag, sizeof(flag)))
+        return !(flag[0] == '0' && flag[1] == 0);
     for (i = 0; off_name[i] && i < sizeof(off_mangled) - 1; i++)
         off_mangled[i] = off_name[i];
     off_mangled[i] = 0;
@@ -2235,7 +2236,7 @@ __asm__(
     ".text\n"
     ".globl _CreateDeviceThunk\n"
     "_CreateDeviceThunk:\n"
-    "    movl 24(%esp), %eax\n"
+    "    movl 28(%esp), %eax\n"
     "    movl %eax, _g_cd_ppdev\n"
     "    movl _g_orig_create_device, %eax\n"
     "    call *%eax\n"
@@ -3881,6 +3882,34 @@ static BOOL TryRepairNullBase(PCONTEXT ctx, PEXCEPTION_RECORD rec)
     if (fault >= 0x1000) return FALSE;
     regs[0] = &ctx->Ebx; regs[1] = &ctx->Esi; regs[2] = &ctx->Edi;
     regs[3] = &ctx->Eax; regs[4] = &ctx->Ecx; regs[5] = &ctx->Edx;
+    {
+        /* Inside the backend libraries, masking a NULL with a zero page
+         * only moves the crash downstream (garbage indices/floats).  Let the
+         * true fault surface only when AYODANCE_UNMASK_BACKEND=1. */
+        HMODULE mod = NULL;
+        static int unmask = -1;
+        if (unmask < 0) {
+            char flag[8];
+            unmask = GetEnvironmentVariableA("AYODANCE_UNMASK_BACKEND", flag, sizeof(flag)) ? 1 : 0;
+        }
+        if (!unmask) goto do_repair;
+        static unsigned suppressed;
+        if (GetModuleHandleExA(4, (LPCSTR)(ULONG_PTR)ctx->Eip, &mod) && mod &&
+            (mod == GetModuleHandleA("wined3d.dll") ||
+             mod == GetModuleHandleA("d3d9.dll"))) {
+            if (suppressed++ < 4) {
+                char line[128];
+                char *q = line;
+                q = Put(q, "AYODANCE_SHIM  null-base suppressed in backend eip=");
+                q = PutHex(q, ctx->Eip);
+                *q++ = '\n';
+                *q = 0;
+                LogRaw(line);
+            }
+            return FALSE;
+        }
+    }
+do_repair:
     for (i = 0; i < 6; i++) {
         DWORD v = *regs[i];
         if (v < 0x10000 && fault >= v && fault - v < 0x1000) {
@@ -4255,9 +4284,58 @@ static void InstallLightStubs(void)
     LogRaw("AYODANCE_SHIM  light stubs installed\n");
 }
 
+
+/* _wined3d_buffer_get_parent guard: Audition's stateblock code passes
+ * counts/sizes where buffer pointers belong (wrapper-device fields read at
+ * genuine-device offsets).  Return NULL parent for bogus buffers instead of
+ * faulting inside wined3d; callers already null-check the result. */
+typedef void *(WINAPI *pfnBufferGetParent)(void *);
+static pfnBufferGetParent g_realBufferGetParent;
+
+static void *WINAPI HookBufferGetParent(void *buffer)
+{
+    if (!buffer || (DWORD)(ULONG_PTR)buffer < 0x10000 ||
+        IsBadReadPtr((char *)buffer + 0x8C, 4))
+        return NULL;
+    return g_realBufferGetParent(buffer);
+}
+
+static void InstallBufferGuard(void)
+{
+    static BOOL done;
+    HMODULE w3d;
+    void *t;
+    char flag[8];
+
+    if (done) return;
+    done = TRUE;
+    if (!EnvDefaultOn("AYODANCE_GUARDBUF", "AYODANCE_NO_GUARDBUF"))
+        return;
+    w3d = GetModuleHandleA("wined3d.dll");
+    if (!w3d) w3d = LoadLibraryA("wined3d.dll");
+    if (!w3d) return;
+    t = (void *)GetProcAddress(w3d, "wined3d_buffer_get_parent");
+    if (!t) {
+        LogRaw("AYODANCE_SHIM  buffer_get_parent export not found\n");
+        return;
+    }
+    g_realBufferGetParent = (pfnBufferGetParent)MakeTrampolineVar(t);
+    if (g_realBufferGetParent)
+        PatchExport(w3d, "wined3d_buffer_get_parent", (void *)HookBufferGetParent);
+    LogRaw("AYODANCE_SHIM  buffer_get_parent guard installed\n");
+}
+
 static void InstallDeviceDecrefHook(void)
 {
     HMODULE w3d;
+    {
+        char flag[8];
+        if (GetEnvironmentVariableA("AYODANCE_DECREF_SWALLOW", flag, sizeof(flag)) &&
+            flag[0] == '0') {
+            LogRaw("AYODANCE_SHIM  device-decref swallow disabled by env\n");
+            return;
+        }
+    }
     void *target;
     char line[128];
     char *p = line;
@@ -4301,6 +4379,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         PatchExport(GetModuleHandleA("kernel32.dll"), "ExitProcess", (void *)HookExitProcess);
         InstallDeviceDecrefHook();
         InstallLightStubs();
+        InstallBufferGuard();
         InstallQuitHooks();
         InstallFakeXign();
         InstallXignFileHooks();
