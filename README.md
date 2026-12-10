@@ -1,0 +1,148 @@
+# ayodance-linux
+
+Play **Audition AyoDance** (Indonesia, Megaxus) on Linux through Wine/Proton,
+without modifying the game's own files.
+
+The project ships two small, reversible changes:
+
+1. **A 5-byte NOP patch** in your Proton runner's 32-bit `ntdll.so`
+   (`scripts/patch-proton-ntdll.sh`). Audition calls `NtFreeVirtualMemory`
+   with a misaligned `MEM_RELEASE` address; Wine rejects it and the game
+   exits during startup. The patch removes that one alignment check.
+2. **A proxy `TaskKeyHookWD.dll`** (`src/TaskKeyHookWD_proxy.cpp`) that sits
+   where the game's anti-cheat keyboard-hook DLL normally loads. It loads the
+   genuine module (`TaskKeyHookWD_real.dll`) unchanged and repairs, in-process,
+   the handful of places where Wine/Proton behaviour diverges from Windows:
+   the Themida-packed anti-cheat's manual module mapping, D3D9 device-parent
+   table corruption, device teardown ordering, and a few null-deref sites in
+   post-login scene setup. The original DLL is always preserved for rollback.
+
+No game binaries, memory dumps, or logs are part of this repository — see
+`docs/REVERSE_ENGINEERING.md` for the full technical reference.
+
+## Current status
+
+- ✅ Patcher, splash, loading progress, and the **Dancer Login screen render**
+- ✅ XIGNCODE3 initialization bypassed (fake session); login server session
+  establishes and the **CAPTCHA (“code”) image + code are delivered**
+- ✅ Correct credentials + CAPTCHA are accepted by the server and the client
+  advances into post-login scene setup
+- ⚠️ Post-login lobby/3D scene still crashes intermittently inside
+  wined3d/D3DX texture creation (active work — see docs)
+- ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; long
+  in-lobby sessions are still being verified
+
+## Prerequisites
+
+- A working Wine/Proton setup for AyoDance (Steam, Faugus Launcher, or Lutris)
+  with a 32-bit-capable Proton runner you can patch (see below).
+- To build from source: `i686-w64-mingw32-g++`
+  (Debian/Ubuntu: `sudo apt install g++-mingw-w64-i686`; Fedora:
+  `sudo dnf install mingw32-gcc-c++`).
+- Or download a prebuilt `TaskKeyHookWD.dll` from GitHub Releases.
+
+## Installation (end users)
+
+### 1. Patch your Proton runner (one time, per Proton build)
+
+```bash
+./scripts/patch-proton-ntdll.sh /path/to/your-proton-directory
+```
+
+This locates `lib/wine/i386-unix/ntdll.so` inside the Proton directory,
+verifies the exact byte signature of the gate, saves `ntdll.so.bak`, and
+applies the 5-byte NOP. Re-running is safe (it detects an already-patched
+file). Undo with `--restore`:
+
+```bash
+./scripts/patch-proton-ntdll.sh /path/to/your-proton-directory --restore
+```
+
+### 2. Build (or take the release DLL) and install the proxy
+
+```bash
+./scripts/build.sh            # or: make
+./scripts/install.sh /path/to/AyoDance
+```
+
+`install.sh` preserves the genuine anti-cheat DLL as
+`TaskKeyHookWD.before.dll`, renames the original to
+`TaskKeyHookWD_real.dll` (which the proxy loads at runtime), and copies the
+proxy into place. It refuses to run if the folder doesn't look like an
+AyoDance install.
+
+### 3. Play
+
+Launch the game through your usual launcher (Steam / Faugus / Lutris) and
+click **Start** on the patcher. Nothing else is required: the working fixes
+(XIGNCODE bypass, D3D9 repairs) are enabled by default with zero environment
+variables.
+
+### Uninstall / rollback
+
+```bash
+./scripts/uninstall.sh /path/to/AyoDance
+```
+
+This restores the genuine `TaskKeyHookWD.dll` from backup and removes the
+renamed copy. Run the Proton patch script with `--restore` to undo step 1.
+
+## Developer workflow
+
+```bash
+./scripts/dev-run.sh /tmp/ayodance-shim/run-001 AYODANCE_NETLOG=1
+# builds, deploys the proxy to the game dir, kills the prefix wineserver,
+# launches patcher.exe via umu-run; logs land in the given dir and
+# /tmp/opencode/ayodance-shim/shim.log
+```
+
+`dev-run.sh` takes the log directory first and optional `ENV=VAL` assignments
+after it (same convention as the old `run.sh`). Key knobs:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AYODANCE_NO_FAKE_XIGN` | unset | Disable the XIGNCODE3 bypass (real loader path; login will fail with error `0x57`) |
+| `AYODANCE_NETLOG=1` | off | Log send/recv payloads (hex) — noisy, for protocol work |
+| `AYODANCE_STUBLIGHT` / `AYODANCE_NO_STUBLIGHT` | on | Stub wined3d light/stateblock functions (post-login crash workaround) |
+| `AYODANCE_DECREF_ALWAYS=1` | off | Swallow device decrefs forever instead of startup-only |
+| `AYODANCE_SYNCCONNECT=1` | off | Debug: synchronous-connect shim (breaks the working native flow — leave off) |
+| `AYODANCE_UNWRAP=1` | off | Debug: log `pDevice` at D3DX texture calls |
+| `AYODANCE_NOHOOK=1` | off | Don't load the genuine anti-cheat module (diagnostic A/B) |
+| `PROTON_USE_WINED3D=0` | `1` | Use DXVK instead of wined3d (experimental; see docs) |
+
+## Release packaging
+
+```bash
+./scripts/package-release.sh 0.1.0
+# -> dist/ayodance-linux-0.1.0.tar.gz  (DLL + scripts + README + LICENSE)
+```
+
+## Repository layout
+
+```
+src/        proxy DLL source (single-file C++, .def)
+scripts/    build / patch-proton / install / uninstall / dev-run / package
+docs/       REVERSE_ENGINEERING.md — VAs, loader mechanics, findings, open Qs
+build/      compiled output (git-ignored)
+dist/       release tarballs (git-ignored)
+```
+
+## License
+
+MIT — see `LICENSE`. This is an independent compatibility project; Audition
+and AyoDance are trademarks of their respective owners. No game assets are
+distributed here.
+
+## Troubleshooting
+
+- **Game exits immediately / black window**: ensure the Proton patch was
+  applied to the exact runner your launcher uses, and that the proxy DLL is
+  the one from `scripts/build.sh`. Re-run install and check that
+  `TaskKeyHookWD_real.dll` exists next to it.
+- **“Error terdeteksi / Please try after N seconds” dialog**: expected during
+  the first seconds on the login screen (a local countdown state machine);
+  click OK and continue. It does not block login.
+- **CAPTCHA box stays grey**: you are running without the XIGNCODE bypass —
+  check `AYODANCE_NO_FAKE_XIGN` is not set in your launcher environment.
+- **Launcher-specific env**: Steam launch options / Faugus / Lutris runners
+  that scrub environment variables are fine — release defaults need none.

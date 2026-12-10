@@ -1,0 +1,31 @@
+# Build outputs (never commit binaries)
+build/
+dist/
+*.o
+*.dll
+*.exe
+*.so
+*.bin
+*.log
+*.tar.gz
+*.zip
+
+# Runtime artifacts (game binaries / dumps must never enter git history)
+TaskKeyHookWD.before.dll
+TaskKeyHookWD_real.dll
+gametext.bin
+gamedata.bin
+xem.bin
+shim.log
+shot*.png
+clicker
+
+# Editor / temp files
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.orig
+*.bak
+.DS_Store
