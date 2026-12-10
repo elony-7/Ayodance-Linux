@@ -2366,15 +2366,38 @@ static void *WINAPI HookDirect3DCreate9(unsigned sdk)
     if (r) {
         void **vtbl = *(void ***)r;
         DWORD old;
-        if (!IsBadReadPtr(vtbl, 17 * 4) &&
-            vtbl[16] != (void *)CreateDeviceThunk) {
-            if (!g_orig_create_device)
-                g_orig_create_device = (DWORD)(ULONG_PTR)vtbl[16];
-            VirtualProtect(&vtbl[16], 4, PAGE_READWRITE, &old);
-            vtbl[16] = (void *)CreateDeviceThunk;
-            VirtualProtect(&vtbl[16], 4, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), &vtbl[16], 4);
-            LogRaw("AYODANCE_SHIM  CreateDevice vtable hook installed\n");
+        /* Idempotency: Direct3DCreate9 may be called repeatedly.  Never
+         * capture our own thunk as the original (recursion / jump to a
+         * corrupted target), and never patch a copied vtable whose slot
+         * does not point into d3d9.dll itself. */
+        if (!IsBadReadPtr(vtbl, 17 * 4)) {
+            if (vtbl[16] == (void *)CreateDeviceThunk) {
+                LogRaw("AYODANCE_SHIM  CreateDevice vtable already hooked (orig kept)\n");
+            } else {
+                HMODULE mod = NULL;
+                HMODULE d3d9m = GetModuleHandleA("d3d9.dll");
+                BOOL in_d3d9 = d3d9m &&
+                    GetModuleHandleExA(4, (LPCSTR)vtbl[16], &mod) && mod == d3d9m;
+                if (!in_d3d9) {
+                    char line[192];
+                    char *p = line;
+                    p = Put(p, "AYODANCE_SHIM  CreateDevice vtable[16] not in d3d9 (");
+                    p = PutHex(p, (DWORD)(ULONG_PTR)vtbl[16]);
+                    p = Put(p, "); hook skipped\n");
+                    *p = 0;
+                    LogRaw(line);
+                } else {
+                    if (!g_orig_create_device)
+                        g_orig_create_device = (DWORD)(ULONG_PTR)vtbl[16];
+                    if (g_orig_create_device != (DWORD)(ULONG_PTR)CreateDeviceThunk) {
+                        VirtualProtect(&vtbl[16], 4, PAGE_READWRITE, &old);
+                        vtbl[16] = (void *)CreateDeviceThunk;
+                        VirtualProtect(&vtbl[16], 4, old, &old);
+                        FlushInstructionCache(GetCurrentProcess(), &vtbl[16], 4);
+                        LogRaw("AYODANCE_SHIM  CreateDevice vtable hook installed\n");
+                    }
+                }
+            }
         }
     }
     return r;
@@ -2607,6 +2630,15 @@ static unsigned WINAPI HookDevRelease(void *self)
         }
     }
     r = g_o_dev_release(self);
+    if (r == 0 && !IsBadReadPtr((void *)(ULONG_PTR)0x03C33CF0, 4) &&
+        *(DWORD *)(ULONG_PTR)0x03C33CF0 == (DWORD)(ULONG_PTR)self) {
+        /* Audition's wrapper CreateDevice skips creation when the global is
+         * non-null (0x52DC54).  The global still points at this just-freed
+         * device; clear it so the next wrapper CreateDevice really creates
+         * a replacement instead of reusing freed memory. */
+        *(DWORD *)(ULONG_PTR)0x03C33CF0 = 0;
+        OutputDebugStringA("AYODANCE_SHIM  device global nulled on final release\n");
+    }
     DevTrack *d = FindDev(self, TRUE);
     if (d) {
         d->last_release_t = TraceNow();
@@ -3012,26 +3044,40 @@ static DWORD WINAPI TracePoll(LPVOID lp)
             }
         }
         if (gdev && !IsBadReadPtr((void *)(ULONG_PTR)0x03C6AE40, 4)) {
-            /* Audition's device wrapper singleton ([0x3C6AE40]) forwards via
-             * *(wrapper+0).  After a device recreation the genuine device
-             * global changes first; if the wrapper slot still points at the
-             * old generation, backend calls read freed/stale fields. */
+            /* [[0x3C6AE40]+0] is Audition's own renderer-object sub-pointer
+             * (e.g. the "MeshShader" object at fault sites), NOT a stale
+             * genuine IDirect3DDevice9*.  Overwriting it with the genuine
+             * device corrupts Audition's C++ dispatch: its slot-9 call
+             * (this,0,arg) then lands in Wine GetCreationParameters with a
+             * NULL out-param (wined3d+0xCF20F write to 0).  Log-only by
+             * default; AYODANCE_FIX_WRAPPER_INNER=1 restores the old write
+             * for A/B comparisons. */
+            static int fix_inner = -1;
             DWORD wrap = *(DWORD *)(ULONG_PTR)0x03C6AE40;
+            if (fix_inner < 0) {
+                char flag[8];
+                fix_inner = GetEnvironmentVariableA("AYODANCE_FIX_WRAPPER_INNER",
+                                                    flag, sizeof(flag)) ? 1 : 0;
+            }
             if (wrap && !IsBadReadPtr((void *)(ULONG_PTR)wrap, 4)) {
                 DWORD inner = *(DWORD *)(ULONG_PTR)wrap;
                 if (inner != gdev) {
-                    char line[224];
-                    char *q = line;
-                    q = Put(q, "AYODANCE_SHIM  trace wrapper-inner stale wrap=");
-                    q = PutHex(q, wrap);
-                    q = Put(q, " inner=");
-                    q = PutHex(q, inner);
-                    q = Put(q, " gdev=");
-                    q = PutHex(q, gdev);
-                    q = Put(q, " -> fixing\n");
-                    *q = 0;
-                    LogRaw(line);
-                    *(DWORD *)(ULONG_PTR)wrap = gdev;
+                    static unsigned stale_logged;
+                    if (stale_logged++ < 20) {
+                        char line[256];
+                        char *q = line;
+                        q = Put(q, "AYODANCE_SHIM  trace wrapper-inner differs wrap=");
+                        q = PutHex(q, wrap);
+                        q = Put(q, " inner=");
+                        q = PutHex(q, inner);
+                        q = Put(q, " gdev=");
+                        q = PutHex(q, gdev);
+                        q = Put(q, fix_inner ? " -> fixing (AYODANCE_FIX_WRAPPER_INNER=1)\n"
+                                             : " (log-only; overwrite disabled by default)\n");
+                        *q = 0;
+                        LogRaw(line);
+                    }
+                    if (fix_inner) *(DWORD *)(ULONG_PTR)wrap = gdev;
                 }
             }
         }
@@ -3066,20 +3112,31 @@ static void InstallTraceHooks(void)
     done = TRUE;
     if (!TraceEnabled()) return;
 
-    w3d = GetModuleHandleA("wined3d.dll");
-    if (!w3d) w3d = LoadLibraryA("wined3d.dll");
-    if (w3d) {
-        t = (void *)GetProcAddress(w3d, "wined3d_stateblock_apply");
-        g_realW3dApply = (pfnW3dApply)MakeTrampolineVar(t);
-        if (g_realW3dApply)
-            PatchExport(w3d, "wined3d_stateblock_apply", (void *)HookW3dApply);
-        t = (void *)GetProcAddress(w3d, "wined3d_device_reset");
-        g_realW3dReset = (pfnW3dReset)MakeTrampolineVar(t);
-        if (g_realW3dReset)
-            PatchExport(w3d, "wined3d_device_reset", (void *)HookW3dReset);
+    /* wined3d export patching is opt-in (AYODANCE_TRACE_W3D=1): the builtin
+     * relay-thunk entry does not present a plain (sb,dev) stack layout to
+     * the hook (dev arrived as the d3d9 caller's return address) and the
+     * first Apply corrupted the return path (pin-clean run died at a
+     * wined3d .rdata address 3 ms after the first apply log).  Device
+     * vtable tracing above covers lifecycle without touching exports. */
+    {
+        char flag[8];
+        if (GetEnvironmentVariableA("AYODANCE_TRACE_W3D", flag, sizeof(flag))) {
+            w3d = GetModuleHandleA("wined3d.dll");
+            if (!w3d) w3d = LoadLibraryA("wined3d.dll");
+            if (w3d) {
+                t = (void *)GetProcAddress(w3d, "wined3d_stateblock_apply");
+                g_realW3dApply = (pfnW3dApply)MakeTrampolineVar(t);
+                if (g_realW3dApply)
+                    PatchExport(w3d, "wined3d_stateblock_apply", (void *)HookW3dApply);
+                t = (void *)GetProcAddress(w3d, "wined3d_device_reset");
+                g_realW3dReset = (pfnW3dReset)MakeTrampolineVar(t);
+                if (g_realW3dReset)
+                    PatchExport(w3d, "wined3d_device_reset", (void *)HookW3dReset);
+            }
+        }
     }
     CreateThread(NULL, 0, TracePoll, NULL, 0, NULL);
-    LogRaw("AYODANCE_SHIM  trace hooks installed (apply/reset + device watcher)\n");
+    LogRaw("AYODANCE_SHIM  trace hooks installed (device watcher; wined3d exports opt-in)\n");
 }
 
 static void InstallD3dxUnwrap(void)
@@ -4651,7 +4708,12 @@ static BOOL TryRepairOps(PCONTEXT ctx, PEXCEPTION_RECORD rec)
     unsigned i;
     int off;
 
-    if (!ops || fault >= 0x1000) return FALSE;
+    /* Lobby texture load overwrites the cell with texture dimensions
+     * (0x1603 seen in pin-clean2 _wined3d_texture_init call [eax+0xC]);
+     * the old 0x1000 fault ceiling let that one through to SEH unwind
+     * and exit.  The cell<0x10000 + displacement-8/12 + sibling checks
+     * below already bound false positives. */
+    if (!ops || fault >= 0x10000) return FALSE;
     regs[0] = ctx->Ecx; regs[1] = ctx->Eax; regs[2] = ctx->Edx;
     regs[3] = ctx->Esi; regs[4] = ctx->Edi; regs[5] = ctx->Ebx;
 
