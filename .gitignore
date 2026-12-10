@@ -10,6 +10,9 @@ dist/
 *.tar.gz
 *.zip
 
+# Private reverse-engineering notes: kept outside this repo, never upload
+docs/REVERSE_ENGINEERING.md
+
 # Runtime artifacts (game binaries / dumps must never enter git history)
 TaskKeyHookWD.before.dll
 TaskKeyHookWD_real.dll

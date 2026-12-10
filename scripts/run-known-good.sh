@@ -1,7 +1,7 @@
 #!/bin/bash
 # Known-good configuration that reaches the lobby (verified 2026-12-11,
-# see README "Known-working configuration" and docs/REVERSE_ENGINEERING.md
-# section 11). Click Start on the patcher, then log in interactively.
+# see README "Known-working configuration"). Click Start on the patcher,
+# then log in interactively.
 #
 #   Usage: scripts/run-known-good.sh [logdir]
 set -eu

@@ -17,8 +17,7 @@ The project ships two small, reversible changes:
    table corruption, device teardown ordering, and a few null-deref sites in
    post-login scene setup. The original DLL is always preserved for rollback.
 
-No game binaries, memory dumps, or logs are part of this repository — see
-`docs/REVERSE_ENGINEERING.md` for the full technical reference.
+No game binaries, memory dumps, or logs are part of this repository.
 
 ## Current status
 
@@ -30,7 +29,7 @@ No game binaries, memory dumps, or logs are part of this repository — see
 - ✅ **Lobby reached and playing** (2026-12-11, user-confirmed in a
   zero-env Faugus session): after login the client enters the lobby,
   renders, stays connected, and gameplay works (see “Known-working
-  configuration” below and `docs/REVERSE_ENGINEERING.md` §11)
+  configuration” below)
 - ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; long
   in-lobby sessions are still being verified
 
@@ -193,7 +192,6 @@ after it (same convention as the old `run.sh`). Key knobs:
 ```
 src/        proxy DLL source (single-file C++, .def)
 scripts/    build / patch-proton / install / uninstall / dev-run / package
-docs/       REVERSE_ENGINEERING.md — VAs, loader mechanics, findings, open Qs
 build/      compiled output (git-ignored)
 dist/       release tarballs (git-ignored)
 ```
