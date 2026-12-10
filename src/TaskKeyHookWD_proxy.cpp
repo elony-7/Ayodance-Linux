@@ -668,6 +668,15 @@ static BOOL WINAPI HookDestroyWindow(HWND hwnd)
         *p = 0;
         LogRaw(line);
         r = g_realDestroyWindow(hwnd);
+        {
+            char line2[128];
+            char *q = line2;
+            q = Put(q, "AYODANCE_SHIM  DestroyWindow forwarded returned ");
+            q = PutHex(q, (DWORD)r);
+            *q++ = '\n';
+            *q = 0;
+            LogRaw(line2);
+        }
         return r;
     }
     p = Put(p, " SWALLOWED (wined3d fake window)\n");
@@ -4812,6 +4821,14 @@ static LONG CALLBACK ShimHandlerInner(PEXCEPTION_POINTERS ExceptionInfo)
         LogAccessViolation(rec, ctx);
         if (ctx->Eip >= 0x00400000 && ctx->Eip < 0x04400000)
             LogBytes("avsite", ctx->Eip - 0x40, 0x120);
+        else if (ctx->Eip >= 0x00100000 && ctx->Eip < 0x80000000) {
+            /* Execution landed in stack/heap data (e.g. the t=72s freeze:
+             * eip=044BF898 write=B41A00B7, no code dump captured then).
+             * Dump the bytes being executed and the stack qwords at Esp
+             * so the jump source can be identified offline. */
+            LogBytes("stackcode", ctx->Eip - 0x20, 0xA0);
+            LogHex("crashstack", ctx->Esp);
+        }
         if (ctx->Eip < 0x10000) {
             DWORD ebp = ctx->Ebp;
             unsigned i;
