@@ -2474,6 +2474,10 @@ static pfnDevLightEnable g_o_dev_light;
 static pfnDevCreateSB g_o_dev_csb;
 static pfnDevBeginSB g_o_dev_bsb;
 static pfnDevEndSB g_o_dev_esb;
+typedef int (WINAPI *pfnDevSetStream)(void *, unsigned, void *, unsigned, unsigned);
+typedef int (WINAPI *pfnDevSetIndices)(void *, void *);
+static pfnDevSetStream g_o_dev_setstream;
+static pfnDevSetIndices g_o_dev_setindices;
 static pfnDevRel g_o_sb_release;
 static pfnSbApply g_o_sb_apply;
 
@@ -2719,12 +2723,70 @@ static void InstallSbHooks(void *sb)
     OutputDebugStringA("AYODANCE_SHIM  stateblock vtable hooks installed\n");
 }
 
+
+static void *UnwrapBuffer(void *buf, const char *what)
+{
+    static unsigned logged;
+    void *inner = NULL;
+    char flag[8];
+    BOOL substitute;
+
+    if (!buf) return buf;
+    if (VtableInD3d9(buf)) return buf;
+    if (!IsBadReadPtr(buf, 4)) inner = *(void **)buf;
+    substitute = GetEnvironmentVariableA("AYODANCE_UNWRAP_SUB", flag, sizeof(flag)) != 0;
+    if (inner && VtableInD3d9(inner)) {
+        if (logged++ < 20) {
+            char line[224];
+            char *q = line;
+            q = Put(q, "AYODANCE_SHIM  unwrap buffer via +0 at ");
+            q = Put(q, what);
+            q = Put(q, " buf=");
+            q = PutHex(q, (DWORD)(ULONG_PTR)buf);
+            q = Put(q, " inner=");
+            q = PutHex(q, (DWORD)(ULONG_PTR)inner);
+            q = Put(q, substitute ? " SUBSTITUTED\n" : " (log-only)\n");
+            *q = 0;
+            LogRaw(line);
+        }
+        return substitute ? inner : buf;
+    }
+    if ((DWORD)(ULONG_PTR)buf < 0x10000 || IsBadReadPtr((char *)buf + 0x8C, 4)) {
+        if (logged++ < 20) {
+            char line[224];
+            char *q = line;
+            q = Put(q, "AYODANCE_SHIM  bogus buffer at ");
+            q = Put(q, what);
+            q = Put(q, " buf=");
+            q = PutHex(q, (DWORD)(ULONG_PTR)buf);
+            q = Put(q, substitute ? " -> NULL\n" : " (log-only)\n");
+            *q = 0;
+            LogRaw(line);
+        }
+        return substitute ? NULL : buf;
+    }
+    return buf;
+}
+
+static int WINAPI HookDevSetStream(void *self, unsigned stream, void *buffer,
+                                   unsigned offset, unsigned stride)
+{
+    buffer = UnwrapBuffer(buffer, "SetStreamSource");
+    return g_o_dev_setstream(self, stream, buffer, offset, stride);
+}
+
+static int WINAPI HookDevSetIndices(void *self, void *buffer)
+{
+    buffer = UnwrapBuffer(buffer, "SetIndices");
+    return g_o_dev_setindices(self, buffer);
+}
+
 static void InstallDeviceHooks(void *device)
 {
     void **vtbl;
     if (!device || IsBadReadPtr(device, 4)) return;
     vtbl = *(void ***)device;
-    if (!vtbl || vtbl == g_patched_dev_vtbl || IsBadReadPtr(vtbl, 62 * 4)) return;
+    if (!vtbl || vtbl == g_patched_dev_vtbl || IsBadReadPtr(vtbl, 105 * 4)) return;
     g_o_dev_release = (pfnDevRel)vtbl[2];
     g_o_dev_reset = (pfnDevReset)vtbl[16];
     g_o_dev_light = (pfnDevLightEnable)vtbl[53];
@@ -2737,6 +2799,10 @@ static void InstallDeviceHooks(void *device)
     PatchVtableSlot(vtbl, 59, (void *)HookDevCreateSB);
     PatchVtableSlot(vtbl, 60, (void *)HookDevBeginSB);
     PatchVtableSlot(vtbl, 61, (void *)HookDevEndSB);
+    g_o_dev_setstream = (pfnDevSetStream)vtbl[100];
+    g_o_dev_setindices = (pfnDevSetIndices)vtbl[104];
+    PatchVtableSlot(vtbl, 100, (void *)HookDevSetStream);
+    PatchVtableSlot(vtbl, 104, (void *)HookDevSetIndices);
     g_patched_dev_vtbl = vtbl;
     OutputDebugStringA("AYODANCE_SHIM  device vtable trace hooks installed\n");
 }
@@ -2837,6 +2903,73 @@ static DWORD WINAPI TracePoll(LPVOID lp)
             *q = 0;
             LogRaw(line);
             last = 0;
+        }
+        if (gdev && !IsBadReadPtr((void *)(ULONG_PTR)0x03C6AE40, 4) &&
+            !IsBadReadPtr((void *)(ULONG_PTR)gdev, 4)) {
+            /* Find Audition's copied device vtable inside its wrapper object
+             * (a dword equal to the genuine vtable) and patch the same slots
+             * there -- Audition calls through the copy, bypassing our hooks
+             * on the genuine vtable. */
+            static DWORD wrap_patched_for;
+            DWORD wrap0 = *(DWORD *)(ULONG_PTR)0x03C6AE40;
+            if (wrap0 && wrap0 != wrap_patched_for &&
+                !IsBadReadPtr((void *)(ULONG_PTR)wrap0, 0x600)) {
+                void *genuine_vtbl = *(void **)(ULONG_PTR)gdev;
+                unsigned off;
+                for (off = 0; off < 0x600; off += 4) {
+                    if (*(void **)(ULONG_PTR)(wrap0 + off) == genuine_vtbl) {
+                        char line[192];
+                        char *q = line;
+                        q = Put(q, "AYODANCE_SHIM  wrapper vtable copy found wrap=");
+                        q = PutHex(q, wrap0);
+                        q = Put(q, " off=");
+                        q = PutHex(q, off);
+                        *q++ = '\n';
+                        *q = 0;
+                        LogRaw(line);
+                        PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 2, (void *)HookDevRelease);
+                        PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 16, (void *)HookDevReset);
+                        PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 53, (void *)HookDevLightEnable);
+                        PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 59, (void *)HookDevCreateSB);
+                        PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 60, (void *)HookDevBeginSB);
+                        PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 61, (void *)HookDevEndSB);
+                        PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 100, (void *)HookDevSetStream);
+                        PatchVtableSlot((void *)(ULONG_PTR)(wrap0 + off), 104, (void *)HookDevSetIndices);
+                        wrap_patched_for = wrap0;
+                        break;
+                    }
+                }
+                if (wrap_patched_for != wrap0 && g_o_dev_setstream) {
+                    /* Fallback: the copy may live in a separate allocation
+                     * referenced from the wrapper; anchor on its slot-100
+                     * function pointer value instead. */
+                    for (off = 0x190; off < 0x600; off += 4) {
+                        if (*(void **)(ULONG_PTR)(wrap0 + off) ==
+                            (void *)g_o_dev_setstream) {
+                            char line[192];
+                            char *q = line;
+                            void *copybase = (void *)(ULONG_PTR)(wrap0 + off - 100 * 4);
+                            q = Put(q, "AYODANCE_SHIM  wrapper copy anchor found wrap=");
+                            q = PutHex(q, wrap0);
+                            q = Put(q, " copy=");
+                            q = PutHex(q, (DWORD)(ULONG_PTR)copybase);
+                            *q++ = '\n';
+                            *q = 0;
+                            LogRaw(line);
+                            PatchVtableSlot(copybase, 2, (void *)HookDevRelease);
+                            PatchVtableSlot(copybase, 16, (void *)HookDevReset);
+                            PatchVtableSlot(copybase, 53, (void *)HookDevLightEnable);
+                            PatchVtableSlot(copybase, 59, (void *)HookDevCreateSB);
+                            PatchVtableSlot(copybase, 60, (void *)HookDevBeginSB);
+                            PatchVtableSlot(copybase, 61, (void *)HookDevEndSB);
+                            PatchVtableSlot(copybase, 100, (void *)HookDevSetStream);
+                            PatchVtableSlot(copybase, 104, (void *)HookDevSetIndices);
+                            wrap_patched_for = wrap0;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if (gdev && !IsBadReadPtr((void *)(ULONG_PTR)0x03C6AE40, 4)) {
             /* Audition's device wrapper singleton ([0x3C6AE40]) forwards via
