@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOGDIR="${1:?usage: dev-run.sh <logdir> [ENV=VAL ...]}"; shift || true
 GAME="${AYODANCE_DIR:-/run/media/eleazar/FE2E27122E26C40D/Games/Ayodance}"
 PREFIX="${WINEPREFIX:-/home/eleazar/Faugus/Ayodance}"
-PROTON="${PROTONPATH:-$HOME/.local/share/Steam/compatibilitytools.d/proton-ayodance-test}"
+PROTON="${PROTONPATH:-$HOME/.local/share/Steam/compatibilitytools.d/proton-ayodance-fix}"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     "$ROOT/scripts/build.sh"

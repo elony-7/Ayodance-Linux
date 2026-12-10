@@ -318,7 +318,7 @@ if [ "$DRYRUN" = "1" ]; then
     echo "DRY RUN — would now:"
     echo "  1. patch Proton ntdll in: $PROTON"
     echo "  2. install proxy into:    $GAME"
-    echo "  3. create 'proton-ayodance-test' shortcut to it (if missing), point Faugus at it + PROTON_USE_WINED3D=1"
+    echo "  3. create 'proton-ayodance-fix' shortcut to it (if missing), point Faugus at it + PROTON_USE_WINED3D=1"
     echo "Nothing was changed."
     exit 0
 fi
@@ -327,14 +327,14 @@ fi
 say "Patching Proton ntdll (one-time, signature-verified, backup kept)…"
 "$PATCH_SH" "$PROTON" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
 
-# Our verified runner "proton-ayodance-test" is nothing but a patched
+# Our verified runner "proton-ayodance-fix" is nothing but a patched
 # stock Wineland copy, so instead of shipping 1.7 GB we alias the name:
 # a symlink in compatibilitytools.d pointing at the patched runner.
 # Faugus/Steam list it by that name and future runs prefer it.
-if [ "$RUNNER_NAME" != "proton-ayodance-test" ]; then
-    ALIAS="$HOME/.local/share/Steam/compatibilitytools.d/proton-ayodance-test"
-    if [ ! -e "$ALIAS" ] && prompt_yn "Create the 'proton-ayodance-test' shortcut to this patched runner? (instant symlink, no copy)" 1; then
-        mkdir -p "$(dirname "$ALIAS")" && ln -s "$PROTON" "$ALIAS" && RUNNER_NAME="proton-ayodance-test"
+if [ "$RUNNER_NAME" != "proton-ayodance-fix" ]; then
+    ALIAS="$HOME/.local/share/Steam/compatibilitytools.d/proton-ayodance-fix"
+    if [ ! -e "$ALIAS" ] && prompt_yn "Create the 'proton-ayodance-fix' shortcut to this patched runner? (instant symlink, no copy)" 1; then
+        mkdir -p "$(dirname "$ALIAS")" && ln -s "$PROTON" "$ALIAS" && RUNNER_NAME="proton-ayodance-fix"
         say "Created $ALIAS -> $PROTON"
     fi
 fi
