@@ -173,6 +173,12 @@ proton_so() {
     done
     return 1
 }
+VERIFIED_VERSION="wineland-11.0-20261202"
+runner_version() {
+    local v=""
+    [ -f "$1/version" ] && v="$(awk '{print $NF}' "$1/version" 2>/dev/null)"
+    printf '%s' "${v:-unknown}"
+}
 proton_is_patched() {
     local so="$1"
     python3 - "$so" <<'PYEOF'
@@ -185,7 +191,14 @@ PYEOF
 
 find_protons() {
     local roots=() d
-    [ -n "${PROTON_DIR:-}" ] && roots+=("$PROTON_DIR")
+    if [ -n "${PROTON_DIR:-}" ]; then
+        # explicit override wins over auto-detection/preference order
+        if proton_so "${PROTON_DIR%/}" >/dev/null; then
+            PROTONS=("${PROTON_DIR%/}")
+            return 0
+        fi
+        warn "PROTON_DIR=$PROTON_DIR has no i386-unix/ntdll.so; ignoring it."
+    fi
     roots+=("$HOME/.local/share/Steam/compatibilitytools.d"
             "$HOME/.steam/steam/compatibilitytools.d"
             "$HOME/.local/share/faugus-launcher/components/proton"
@@ -193,49 +206,40 @@ find_protons() {
             "$HOME/.local/share/bottles/runners"
             "$HOME/.config/heroic/tools/proton"
             "$HOME/.config/heroic/tools/wine")
-    TOOLS_A=(); TOOLS_W=(); TOOLS_B=(); TOOLS_C=()
+    TOOLS_A=(); TOOLS_V=(); TOOLS_W=(); TOOLS_B=(); TOOLS_C=()
     for root in "${roots[@]}"; do
         [ -d "$root" ] || continue
         for d in "$root"/*/; do
             [ -d "$d" ] || continue
             d="${d%/}"
             so="$(proton_so "$d")" || continue
-            case "${d##*/}" in
-                *ayodance*) TOOLS_A+=("$d") ;;
-                *wineland*|*Wineland*) TOOLS_W+=("$d") ;;
-                *) if proton_is_patched "$so"; then TOOLS_B+=("$d"); else TOOLS_C+=("$d"); fi ;;
-            esac
+            if [ "$(runner_version "$d")" = "$VERIFIED_VERSION" ]; then
+                case "${d##*/}" in
+                    *ayodance*) TOOLS_A+=("$d") ;;
+                    *) TOOLS_V+=("$d") ;;
+                esac
+            else
+                case "${d##*/}" in
+                    *wineland*|*Wineland*) TOOLS_W+=("$d") ;;
+                    *) if proton_is_patched "$so"; then TOOLS_B+=("$d"); else TOOLS_C+=("$d"); fi ;;
+                esac
+            fi
         done
     done
-    PROTONS=("${TOOLS_A[@]}" "${TOOLS_W[@]}" "${TOOLS_B[@]}" "${TOOLS_C[@]}")
-}
-
-maybe_download_runner() {
-    # Last resort for users with no runner at all: fetch latest GE-Proton
-    # into Steam's compatibilitytools.d (Faugus picks it up from there).
-    local compat="$HOME/.local/share/Steam/compatibilitytools.d" url=""
-    prompt_yn "No Proton runner found. Download GE-Proton (latest, ~600 MB) into $compat?" 1 || return 1
-    mkdir -p "$compat" || return 1
-    url="$(curl -fsSL https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest 2>/dev/null \
-           | grep -o '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*tar.gz"' \
-           | head -n1 | sed 's/.*: *"//; s/"$//')"
-    [ -n "$url" ] || { warn "could not resolve GE-Proton download URL; install a runner manually (Faugus > Runners) and re-run."; return 1; }
-    say "Downloading $url ... (this is the big one)"
-    download "$url" "${compat}/.ge-proton-download.tar.gz" || return 1
-    tar -xzf "${compat}/.ge-proton-download.tar.gz" -C "$compat" || return 1
-    rm -f "${compat}/.ge-proton-download.tar.gz"
-    return 0
+    PROTONS=("${TOOLS_A[@]}" "${TOOLS_V[@]}" "${TOOLS_W[@]}" "${TOOLS_B[@]}" "${TOOLS_C[@]}")
 }
 
 say "Looking for a Proton runner… (Steam / Faugus / Lutris / Bottles / Heroic)"
 find_protons
-if [ "${#PROTONS[@]}" -eq 0 ]; then
-    maybe_download_runner && find_protons
-fi
-[ "${#PROTONS[@]}" -gt 0 ] || die "no Proton runner found. Install one first: in Faugus open Runners and download e.g. GE-Proton, or via Steam > Settings > Compatibility. Then re-run this command." 2
+[ "${#PROTONS[@]}" -gt 0 ] || die "no Proton runner found. Install Proton-Wineland first: in Faugus open Runners and download Proton-Wineland (the verified build is $VERIFIED_VERSION), then re-run this command. No runner copy is shipped — this script patches the runner you already have." 2
 PROTON="$(pick 'Found these Proton runners — which should run AyoDance?' "${PROTONS[@]}")"
-say "Runner: $PROTON"
+PVER="$(runner_version "$PROTON")"
+say "Runner: $PROTON (version: $PVER)"
 RUNNER_NAME="$(basename "$PROTON")"
+if [ "$PVER" != "$VERIFIED_VERSION" ]; then
+    warn "not the exact verified build ($VERIFIED_VERSION). The patch signature is still verified before patching, but lobby behavior is only proven on $VERIFIED_VERSION."
+    prompt_yn "Continue with this runner anyway?" 1 || die "aborted before patching. Install $VERIFIED_VERSION (Faugus > Runners > Proton-Wineland) and re-run." 2
+fi
 
 # --------------------------------------------------------------------- game
 valid_game() { [ -f "$1/Audition.exe" ] && [ -f "$1/patcher.exe" ] && [ -f "$1/TaskKeyHookWD.dll" ]; }

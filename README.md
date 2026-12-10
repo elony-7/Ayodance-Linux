@@ -87,7 +87,11 @@ curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux/master/scrip
 
 Prerequisites: internet, a Proton runner installed (Steam/Faugus/etc.),
 and AyoDance already installed somewhere (if it isn't found, the script
-tells you exactly what to install first and to re-run). Preview only:
+tells you exactly what to install first and to re-run). No runner copy
+is shipped: the script patches the runner you already have, and checks
+its exact version — the verified build is **Proton-Wineland
+`wineland-11.0-20261202`** (other builds get a warning first). Preview
+only:
 
 ```bash
 AYODANCE_EASY_DRYRUN=1 AYODANCE_EASY_ASSUME_YES=1 \
