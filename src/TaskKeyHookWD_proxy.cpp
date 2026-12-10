@@ -4292,11 +4292,29 @@ static void InstallLightStubs(void)
 typedef void *(WINAPI *pfnBufferGetParent)(void *);
 static pfnBufferGetParent g_realBufferGetParent;
 
+static int WINAPI FakeComStub(void)
+{
+    return 1;
+}
+
 static void *WINAPI HookBufferGetParent(void *buffer)
 {
     if (!buffer || (DWORD)(ULONG_PTR)buffer < 0x10000 ||
-        IsBadReadPtr((char *)buffer + 0x8C, 4))
+        IsBadReadPtr((char *)buffer + 0x8C, 4)) {
+        static unsigned char fake_parent[0x40];
+        static void *fake_vtbl[32];
+        static BOOL fake_ready;
+        char flag[8];
+        if (!fake_ready) {
+            unsigned i;
+            fake_ready = TRUE;
+            for (i = 0; i < 32; i++) fake_vtbl[i] = (void *)FakeComStub;
+            *(void **)&fake_parent[0] = fake_vtbl;
+        }
+        if (GetEnvironmentVariableA("AYODANCE_FAKEPARENT", flag, sizeof(flag)))
+            return fake_parent;
         return NULL;
+    }
     return g_realBufferGetParent(buffer);
 }
 
