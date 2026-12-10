@@ -164,8 +164,10 @@ static int WINAPI HookWsaRecv(UINT_PTR s, WSABUFREC *bufs, DWORD count, DWORD *r
 }
 
 static void InstallNetLogShim(void);
+static BOOL TraceEnabled(void);
 static void InstallXignFileHooks(void);
 static void InstallD3dxUnwrap(void);
+static void InstallTraceHooks(void);
 static void *MakeTrampolineVar(void *target);
 static void PulseSocketEvent(UINT_PTR sock);
 static void LogPtrModule(const char *tag, DWORD addr);
@@ -209,6 +211,8 @@ static void DumpBoxSites(DWORD caller)
         InstallConnectShim();
         InstallNetLogShim();
         InstallD3dxUnwrap();
+        InstallTraceHooks();
+        InstallTraceHooks();
         {
             DWORD slot = *(DWORD *)(ULONG_PTR)0x00D4B458;
             LogExportName("iat-d4b458", slot);
@@ -2230,6 +2234,7 @@ static void InstallNtFileHooks(void)
  * whenever the incoming pDevice does not belong to d3d9.dll.  Env gates:
  * AYODANCE_UNWRAP (log+scan), AYODANCE_UNWRAP_SUB (also substitute). */
 extern "C" { DWORD g_real_device = 0; DWORD g_orig_create_device = 0; DWORD g_cd_ppdev = 0; }
+extern "C" void OnDeviceCreatedC(void *device);
 extern "C" void CreateDeviceThunk(void);
 
 __asm__(
@@ -2246,6 +2251,9 @@ __asm__(
     "    testl %eax, %eax\n"
     "    je 1f\n"
     "    movl %eax, _g_real_device\n"
+    "    pushl %eax\n"
+    "    call _OnDeviceCreatedC\n"
+    "    addl $4, %esp\n"
     "1:\n"
     "    popl %eax\n"
     "    ret\n"
@@ -2412,6 +2420,493 @@ static int WINAPI HookTexCreate(void *dev, unsigned w, unsigned h, unsigned leve
 {
     dev = UnwrapDevice(dev, "CreateTexture");
     return g_realTexCreate(dev, w, h, levels, usage, fmt, pool, out);
+}
+
+
+/* ------------------------------------------------- TRACE_D3D lifecycle ----
+ * Log-only COM lifecycle tracking (AYODANCE_TRACE_D3D=1): device creation,
+ * Reset, Release, stateblock creation and Apply, LightEnable -- each log
+ * line carries this, args, result and caller EIP, then forwards unchanged.
+ * Device/stateblock vtable indices verified against Wine's d3d9.h:
+ *   IDirect3D9::CreateDevice = 16
+ *   IDirect3DDevice9: Release 2, Reset 16, LightEnable 53,
+ *                     CreateStateBlock 59, BeginStateBlock 60, EndStateBlock 61
+ *   IDirect3DStateBlock9: Release 2, Apply 5
+ * Purpose: tell whether post-login Apply/LightEnable run on the current
+ * device or on a released / pre-Reset generation. */
+typedef struct {
+    void *ptr;
+    DWORD first_t;
+    DWORD last_release_t;
+    LONG last_ref;
+    unsigned resets;
+    BOOL released;
+} DevTrack;
+
+typedef struct {
+    void *ptr;
+    void *parent;
+    DWORD created_t;
+    BOOL invalidated;
+    BOOL released;
+} SbTrack;
+
+static DevTrack g_devs[16];
+static unsigned g_dev_count;
+static SbTrack g_sbs[64];
+static unsigned g_sb_count;
+static DWORD g_trace_t0;
+static unsigned g_trace_logged;
+static void *g_patched_dev_vtbl;
+static void *g_patched_sb_vtbl;
+
+typedef unsigned (WINAPI *pfnDevRel)(void *);
+typedef int (WINAPI *pfnDevReset)(void *, void *);
+typedef int (WINAPI *pfnDevLightEnable)(void *, unsigned, int);
+typedef int (WINAPI *pfnDevCreateSB)(void *, unsigned, void **);
+typedef int (WINAPI *pfnDevBeginSB)(void *);
+typedef int (WINAPI *pfnDevEndSB)(void *, void **);
+typedef int (WINAPI *pfnSbApply)(void *);
+
+static pfnDevRel g_o_dev_release;
+static pfnDevReset g_o_dev_reset;
+static pfnDevLightEnable g_o_dev_light;
+static pfnDevCreateSB g_o_dev_csb;
+static pfnDevBeginSB g_o_dev_bsb;
+static pfnDevEndSB g_o_dev_esb;
+static pfnDevRel g_o_sb_release;
+static pfnSbApply g_o_sb_apply;
+
+static BOOL TraceEnabled(void)
+{
+    static int on = -1;
+    char flag[8];
+    if (on < 0)
+        on = GetEnvironmentVariableA("AYODANCE_TRACE_D3D", flag, sizeof(flag)) ? 1 : 0;
+    return on != 0;
+}
+
+static DWORD TraceNow(void)
+{
+    if (!g_trace_t0) g_trace_t0 = GetTickCount();
+    return GetTickCount() - g_trace_t0;
+}
+
+static void TraceLog(const char *what, void *self, DWORD a1, DWORD a2, DWORD res, DWORD caller)
+{
+    char line[256];
+    char *p = line;
+    if (g_trace_logged++ >= 600) return;
+    p = Put(p, "AYODANCE_SHIM  trace ");
+    p = Put(p, what);
+    p = Put(p, " this=");
+    p = PutHex(p, (DWORD)(ULONG_PTR)self);
+    p = Put(p, " a1=");
+    p = PutHex(p, a1);
+    p = Put(p, " a2=");
+    p = PutHex(p, a2);
+    p = Put(p, " res=");
+    p = PutHex(p, res);
+    p = Put(p, " caller=");
+    p = PutHex(p, caller);
+    *p++ = '\n';
+    *p = 0;
+    LogRaw(line);
+}
+
+static DevTrack *FindDev(void *ptr, BOOL create)
+{
+    unsigned i;
+    for (i = 0; i < g_dev_count; i++)
+        if (g_devs[i].ptr == ptr) return &g_devs[i];
+    if (!create || g_dev_count >= 16) return NULL;
+    g_devs[g_dev_count].ptr = ptr;
+    g_devs[g_dev_count].first_t = TraceNow();
+    g_devs[g_dev_count].last_release_t = 0;
+    g_devs[g_dev_count].last_ref = -1;
+    g_devs[g_dev_count].resets = 0;
+    g_devs[g_dev_count].released = FALSE;
+    return &g_devs[g_dev_count++];
+}
+
+static const char *ClassOfDevice(void *ptr, void **parent_out, BOOL *inv_out)
+{
+    DevTrack *found = NULL, *latest = NULL;
+    unsigned i;
+    for (i = 0; i < g_dev_count; i++) {
+        if (g_devs[i].ptr == ptr) found = &g_devs[i];
+        if (!g_devs[i].released &&
+            (!latest || g_devs[i].first_t >= latest->first_t))
+            latest = &g_devs[i];
+    }
+    if (parent_out) *parent_out = found ? found->ptr : NULL;
+    if (inv_out) *inv_out = FALSE;
+    if (!found) return "unknown";
+    if (found->released) return "RELEASED";
+    if (found != latest) return "STALE";
+    if (found->resets) return "CURRENT(post-reset)";
+    return "CURRENT";
+}
+
+static void PatchVtableSlot(void *vtbl, unsigned slot, void *hook)
+{
+    DWORD old;
+    void **slotp = (void **)((char *)vtbl + slot * sizeof(void *));
+    VirtualProtect(slotp, 4, PAGE_READWRITE, &old);
+    *slotp = hook;
+    VirtualProtect(slotp, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), slotp, 4);
+}
+
+static void InstallSbHooks(void *sb);
+
+static unsigned WINAPI HookDevRelease(void *self)
+{
+    unsigned r = g_o_dev_release(self);
+    DevTrack *d = FindDev(self, TRUE);
+    if (d) {
+        d->last_release_t = TraceNow();
+        d->last_ref = (LONG)r;
+        if (r == 0) d->released = TRUE;
+    }
+    TraceLog("Device.Release", self, r, 0, r,
+             (DWORD)(ULONG_PTR)__builtin_return_address(0));
+    return r;
+}
+
+static int WINAPI HookDevReset(void *self, void *params)
+{
+    int r = g_o_dev_reset(self, params);
+    DevTrack *d = FindDev(self, TRUE);
+    unsigned i;
+    if (d) d->resets++;
+    for (i = 0; i < g_sb_count; i++)
+        if (g_sbs[i].parent == self && !g_sbs[i].released)
+            g_sbs[i].invalidated = TRUE;
+    TraceLog("Device.Reset", self, (DWORD)(ULONG_PTR)params, 0, (DWORD)r,
+             (DWORD)(ULONG_PTR)__builtin_return_address(0));
+    return r;
+}
+
+static int WINAPI HookDevLightEnable(void *self, unsigned idx, int enable)
+{
+    int r = g_o_dev_light(self, idx, (unsigned)enable);
+    if (TraceEnabled()) {
+        char line[320];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  trace Device.LightEnable this=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)self);
+        p = Put(p, " idx=");
+        p = PutHex(p, idx);
+        p = Put(p, " enable=");
+        p = PutHex(p, (DWORD)enable);
+        p = Put(p, " class=");
+        p = Put(p, ClassOfDevice(self, NULL, NULL));
+        p = Put(p, " res=");
+        p = PutHex(p, (DWORD)r);
+        p = Put(p, " caller=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)__builtin_return_address(0));
+        *p++ = '\n';
+        *p = 0;
+        if (g_trace_logged++ < 600) LogRaw(line);
+    }
+    return r;
+}
+
+static void RecordSb(void *sb, void *parent)
+{
+    unsigned i;
+    if (!sb) return;
+    for (i = 0; i < g_sb_count; i++)
+        if (g_sbs[i].ptr == sb) return;
+    if (g_sb_count >= 64) return;
+    g_sbs[g_sb_count].ptr = sb;
+    g_sbs[g_sb_count].parent = parent;
+    g_sbs[g_sb_count].created_t = TraceNow();
+    g_sbs[g_sb_count].invalidated = FALSE;
+    g_sbs[g_sb_count].released = FALSE;
+    g_sb_count++;
+    InstallSbHooks(sb);
+}
+
+static int WINAPI HookDevCreateSB(void *self, unsigned type, void **out)
+{
+    int r = g_o_dev_csb(self, type, out);
+    if (r >= 0 && out && *out) RecordSb(*out, self);
+    TraceLog("Device.CreateStateBlock", self, type,
+             out ? (DWORD)(ULONG_PTR)*out : 0, (DWORD)r,
+             (DWORD)(ULONG_PTR)__builtin_return_address(0));
+    return r;
+}
+
+static int WINAPI HookDevBeginSB(void *self)
+{
+    int r = g_o_dev_bsb(self);
+    TraceLog("Device.BeginStateBlock", self, 0, 0, (DWORD)r,
+             (DWORD)(ULONG_PTR)__builtin_return_address(0));
+    return r;
+}
+
+static int WINAPI HookDevEndSB(void *self, void **out)
+{
+    int r = g_o_dev_esb(self, out);
+    if (r >= 0 && out && *out) RecordSb(*out, self);
+    TraceLog("Device.EndStateBlock", self,
+             out ? (DWORD)(ULONG_PTR)*out : 0, 0, (DWORD)r,
+             (DWORD)(ULONG_PTR)__builtin_return_address(0));
+    return r;
+}
+
+static int WINAPI HookSbApply(void *self)
+{
+    void *parent = NULL;
+    BOOL inv = FALSE;
+    const char *cls;
+    int r = g_o_sb_apply(self);
+    if (!TraceEnabled()) return r;
+    if (self && !IsBadReadPtr((char *)self + 0xC, 4))
+        parent = *(void **)((char *)self + 0xC);
+    cls = ClassOfDevice(parent, NULL, &inv);
+    {
+        unsigned i;
+        for (i = 0; i < g_sb_count; i++)
+            if (g_sbs[i].ptr == self) { inv = g_sbs[i].invalidated; break; }
+    }
+    {
+        char line[384];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  trace StateBlock.Apply sb=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)self);
+        p = Put(p, " parent(+0xC)=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)parent);
+        p = Put(p, " class=");
+        p = Put(p, cls);
+        p = Put(p, inv ? " invalidated=1" : " invalidated=0");
+        p = Put(p, " res=");
+        p = PutHex(p, (DWORD)r);
+        p = Put(p, " caller=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)__builtin_return_address(0));
+        *p++ = '\n';
+        *p = 0;
+        if (g_trace_logged++ < 600 || inv || cls[0] != 'C')
+            LogRaw(line);
+    }
+    return r;
+}
+
+static unsigned WINAPI HookSbRelease(void *self)
+{
+    unsigned r = g_o_sb_release(self);
+    unsigned i;
+    for (i = 0; i < g_sb_count; i++)
+        if (g_sbs[i].ptr == self && r == 0) g_sbs[i].released = TRUE;
+    TraceLog("StateBlock.Release", self, r, 0, r,
+             (DWORD)(ULONG_PTR)__builtin_return_address(0));
+    return r;
+}
+
+static void InstallSbHooks(void *sb)
+{
+    void **vtbl;
+    if (!sb || IsBadReadPtr(sb, 4)) return;
+    vtbl = *(void ***)sb;
+    if (!vtbl || vtbl == g_patched_sb_vtbl || IsBadReadPtr(vtbl, 6 * 4)) return;
+    g_o_sb_release = (pfnDevRel)vtbl[2];
+    g_o_sb_apply = (pfnSbApply)vtbl[5];
+    PatchVtableSlot(vtbl, 2, (void *)HookSbRelease);
+    PatchVtableSlot(vtbl, 5, (void *)HookSbApply);
+    g_patched_sb_vtbl = vtbl;
+    OutputDebugStringA("AYODANCE_SHIM  stateblock vtable hooks installed\n");
+}
+
+static void InstallDeviceHooks(void *device)
+{
+    void **vtbl;
+    if (!device || IsBadReadPtr(device, 4)) return;
+    vtbl = *(void ***)device;
+    if (!vtbl || vtbl == g_patched_dev_vtbl || IsBadReadPtr(vtbl, 62 * 4)) return;
+    g_o_dev_release = (pfnDevRel)vtbl[2];
+    g_o_dev_reset = (pfnDevReset)vtbl[16];
+    g_o_dev_light = (pfnDevLightEnable)vtbl[53];
+    g_o_dev_csb = (pfnDevCreateSB)vtbl[59];
+    g_o_dev_bsb = (pfnDevBeginSB)vtbl[60];
+    g_o_dev_esb = (pfnDevEndSB)vtbl[61];
+    PatchVtableSlot(vtbl, 2, (void *)HookDevRelease);
+    PatchVtableSlot(vtbl, 16, (void *)HookDevReset);
+    PatchVtableSlot(vtbl, 53, (void *)HookDevLightEnable);
+    PatchVtableSlot(vtbl, 59, (void *)HookDevCreateSB);
+    PatchVtableSlot(vtbl, 60, (void *)HookDevBeginSB);
+    PatchVtableSlot(vtbl, 61, (void *)HookDevEndSB);
+    g_patched_dev_vtbl = vtbl;
+    OutputDebugStringA("AYODANCE_SHIM  device vtable trace hooks installed\n");
+}
+
+extern "C" void OnDeviceCreatedC(void *device)
+{
+    DevTrack *d;
+    if (!TraceEnabled() || !device) return;
+    d = FindDev(device, TRUE);
+    if (d) {
+        char line[192];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  trace Device.Created dev=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)device);
+        p = Put(p, " t=");
+        p = PutHex(p, TraceNow());
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    InstallDeviceHooks(device);
+}
+
+
+/* ------------------------------------------- TRACE_D3D export log hooks --
+ * Log-only forwarders on wined3d exports that mark lifecycle transitions.
+ * Plus a watcher thread that tracks Audition's device global
+ * ([0x3C33CF0]) across recreations without touching CreateDevice. */
+typedef int (WINAPI *pfnW3dApply)(void *, void *);
+typedef int (WINAPI *pfnW3dReset)(void *, void *);
+
+static pfnW3dApply g_realW3dApply;
+static pfnW3dReset g_realW3dReset;
+
+static int WINAPI HookW3dApply(void *sb, void *dev)
+{
+    int r = g_realW3dApply(sb, dev);
+    if (TraceEnabled()) {
+        DWORD gdev = 0, gdev_w3d = 0;
+        char line[320];
+        char *q = line;
+        if (!IsBadReadPtr((void *)(ULONG_PTR)0x03C33CF0, 4)) {
+            gdev = *(DWORD *)(ULONG_PTR)0x03C33CF0;
+            if (gdev && !IsBadReadPtr((void *)(ULONG_PTR)(gdev + 0x74), 4))
+                gdev_w3d = *(DWORD *)(ULONG_PTR)(gdev + 0x74);
+        }
+        q = Put(q, "AYODANCE_SHIM  trace wined3d_apply sb=");
+        q = PutHex(q, (DWORD)(ULONG_PTR)sb);
+        q = Put(q, " dev=");
+        q = PutHex(q, (DWORD)(ULONG_PTR)dev);
+        q = Put(q, " gdev=");
+        q = PutHex(q, gdev);
+        q = Put(q, " gdev.w3d(+0x74)=");
+        q = PutHex(q, gdev_w3d);
+        q = Put(q, dev == (void *)(ULONG_PTR)gdev_w3d ? " MATCH" :
+                dev == (void *)(ULONG_PTR)gdev ? " MATCH-RAW" : " MISMATCH");
+        q = Put(q, " res=");
+        q = PutHex(q, (DWORD)r);
+        q = Put(q, " caller=");
+        q = PutHex(q, (DWORD)(ULONG_PTR)__builtin_return_address(0));
+        *q++ = '\n';
+        *q = 0;
+        LogRaw(line);
+    }
+    return r;
+}
+
+static int WINAPI HookW3dReset(void *dev, void *params)
+{
+    int r = g_realW3dReset(dev, params);
+    if (TraceEnabled()) {
+        DevTrack *d = FindDev(dev, TRUE);
+        unsigned i;
+        if (d) d->resets++;
+        for (i = 0; i < g_sb_count; i++)
+            if (!g_sbs[i].released) g_sbs[i].invalidated = TRUE;
+        TraceLog("wined3d.Reset", dev, (DWORD)(ULONG_PTR)params, 0, (DWORD)r,
+                 (DWORD)(ULONG_PTR)__builtin_return_address(0));
+    }
+    return r;
+}
+
+static DWORD WINAPI TracePoll(LPVOID lp)
+{
+    DWORD last = 0;
+    unsigned i;
+    (void)lp;
+    for (i = 0; i < 6000; i++) {
+        DWORD gdev = 0;
+        if (!IsBadReadPtr((void *)(ULONG_PTR)0x03C33CF0, 4))
+            gdev = *(DWORD *)(ULONG_PTR)0x03C33CF0;
+        if (!gdev && last) {
+            char line[128];
+            char *q = line;
+            q = Put(q, "AYODANCE_SHIM  trace device-global ");
+            q = PutHex(q, last);
+            q = Put(q, " -> NULL (released)\n");
+            *q = 0;
+            LogRaw(line);
+            last = 0;
+        }
+        if (gdev && !IsBadReadPtr((void *)(ULONG_PTR)0x03C6AE40, 4)) {
+            /* Audition's device wrapper singleton ([0x3C6AE40]) forwards via
+             * *(wrapper+0).  After a device recreation the genuine device
+             * global changes first; if the wrapper slot still points at the
+             * old generation, backend calls read freed/stale fields. */
+            DWORD wrap = *(DWORD *)(ULONG_PTR)0x03C6AE40;
+            if (wrap && !IsBadReadPtr((void *)(ULONG_PTR)wrap, 4)) {
+                DWORD inner = *(DWORD *)(ULONG_PTR)wrap;
+                if (inner != gdev) {
+                    char line[224];
+                    char *q = line;
+                    q = Put(q, "AYODANCE_SHIM  trace wrapper-inner stale wrap=");
+                    q = PutHex(q, wrap);
+                    q = Put(q, " inner=");
+                    q = PutHex(q, inner);
+                    q = Put(q, " gdev=");
+                    q = PutHex(q, gdev);
+                    q = Put(q, " -> fixing\n");
+                    *q = 0;
+                    LogRaw(line);
+                    *(DWORD *)(ULONG_PTR)wrap = gdev;
+                }
+            }
+        }
+        if (gdev && gdev != last) {
+            char line[192];
+            char *q = line;
+            DevTrack *d = FindDev((void *)(ULONG_PTR)gdev, TRUE);
+            q = Put(q, "AYODANCE_SHIM  trace device-global ");
+            q = PutHex(q, last);
+            q = Put(q, " -> ");
+            q = PutHex(q, gdev);
+            q = Put(q, " known=");
+            q = PutHex(q, d ? 1 : 0);
+            *q++ = '\n';
+            *q = 0;
+            LogRaw(line);
+            InstallDeviceHooks((void *)(ULONG_PTR)gdev);
+            last = gdev;
+        }
+        Sleep(20);
+    }
+    return 0;
+}
+
+static void InstallTraceHooks(void)
+{
+    static BOOL done;
+    HMODULE w3d;
+    void *t;
+
+    if (done) return;
+    done = TRUE;
+    if (!TraceEnabled()) return;
+
+    w3d = GetModuleHandleA("wined3d.dll");
+    if (!w3d) w3d = LoadLibraryA("wined3d.dll");
+    if (w3d) {
+        t = (void *)GetProcAddress(w3d, "wined3d_stateblock_apply");
+        g_realW3dApply = (pfnW3dApply)MakeTrampolineVar(t);
+        if (g_realW3dApply)
+            PatchExport(w3d, "wined3d_stateblock_apply", (void *)HookW3dApply);
+        t = (void *)GetProcAddress(w3d, "wined3d_device_reset");
+        g_realW3dReset = (pfnW3dReset)MakeTrampolineVar(t);
+        if (g_realW3dReset)
+            PatchExport(w3d, "wined3d_device_reset", (void *)HookW3dReset);
+    }
+    CreateThread(NULL, 0, TracePoll, NULL, 0, NULL);
+    LogRaw("AYODANCE_SHIM  trace hooks installed (apply/reset + device watcher)\n");
 }
 
 static void InstallD3dxUnwrap(void)
@@ -3944,6 +4439,12 @@ do_repair:
 static BOOL TryRepairDxvkXadd(PCONTEXT ctx)
 {
     static unsigned repairs;
+    static int enabled = -1;
+    if (enabled < 0) {
+        char flag[8];
+        enabled = GetEnvironmentVariableA("AYODANCE_DXVK_XADD", flag, sizeof(flag)) ? 1 : 0;
+    }
+    if (!enabled) return FALSE;
     HMODULE d3d9;
     DWORD site;
     const unsigned char *code;
@@ -4116,8 +4617,11 @@ static LONG CALLBACK ShimHandlerInner(PEXCEPTION_POINTERS ExceptionInfo)
                     *q = 0;
                     LogRaw(line);
                 }
+                /* Do not pop the slot: if the transfer was a tail jmp (no
+                 * return address pushed), consuming [esp] corrupts the
+                 * caller's frame.  For a genuine call the leaked slot is
+                 * discarded harmlessly by the caller's epilogue. */
                 ctx->Eip = ret;
-                ctx->Esp += 4;
                 ctx->Eax = 0;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -4301,6 +4805,18 @@ static void *WINAPI HookBufferGetParent(void *buffer)
 {
     if (!buffer || (DWORD)(ULONG_PTR)buffer < 0x10000 ||
         IsBadReadPtr((char *)buffer + 0x8C, 4)) {
+        static unsigned bogus_logged;
+        if (bogus_logged++ < 20) {
+            char line[192];
+            char *p = line;
+            p = Put(p, "AYODANCE_SHIM  buffer_get_parent bogus arg=");
+            p = PutHex(p, (DWORD)(ULONG_PTR)buffer);
+            p = Put(p, " caller=");
+            p = PutHex(p, (DWORD)(ULONG_PTR)__builtin_return_address(0));
+            *p++ = '\n';
+            *p = 0;
+            LogRaw(line);
+        }
         static unsigned char fake_parent[0x40];
         static void *fake_vtbl[32];
         static BOOL fake_ready;
@@ -4404,6 +4920,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         InstallConnectShim();
         InstallNetLogShim();
         InstallD3dxUnwrap();
+        InstallTraceHooks();
 
         if (GetEnvironmentVariableA("AYODANCE_NOHOOK", flag, sizeof(flag))) {
             OutputDebugStringA("AYODANCE_SHIM  AYODANCE_NOHOOK set, skipping real module\n");
