@@ -193,7 +193,7 @@ find_protons() {
             "$HOME/.local/share/bottles/runners"
             "$HOME/.config/heroic/tools/proton"
             "$HOME/.config/heroic/tools/wine")
-    TOOLS_A=(); TOOLS_B=(); TOOLS_C=()
+    TOOLS_A=(); TOOLS_W=(); TOOLS_B=(); TOOLS_C=()
     for root in "${roots[@]}"; do
         [ -d "$root" ] || continue
         for d in "$root"/*/; do
@@ -202,18 +202,40 @@ find_protons() {
             so="$(proton_so "$d")" || continue
             case "${d##*/}" in
                 *ayodance*) TOOLS_A+=("$d") ;;
+                *wineland*|*Wineland*) TOOLS_W+=("$d") ;;
                 *) if proton_is_patched "$so"; then TOOLS_B+=("$d"); else TOOLS_C+=("$d"); fi ;;
             esac
         done
     done
-    PROTONS=("${TOOLS_A[@]}" "${TOOLS_B[@]}" "${TOOLS_C[@]}")
+    PROTONS=("${TOOLS_A[@]}" "${TOOLS_W[@]}" "${TOOLS_B[@]}" "${TOOLS_C[@]}")
+}
+
+maybe_download_runner() {
+    # Last resort for users with no runner at all: fetch latest GE-Proton
+    # into Steam's compatibilitytools.d (Faugus picks it up from there).
+    local compat="$HOME/.local/share/Steam/compatibilitytools.d" url=""
+    prompt_yn "No Proton runner found. Download GE-Proton (latest, ~600 MB) into $compat?" 1 || return 1
+    mkdir -p "$compat" || return 1
+    url="$(curl -fsSL https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest 2>/dev/null \
+           | grep -o '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*tar.gz"' \
+           | head -n1 | sed 's/.*: *"//; s/"$//')"
+    [ -n "$url" ] || { warn "could not resolve GE-Proton download URL; install a runner manually (Faugus > Runners) and re-run."; return 1; }
+    say "Downloading $url ... (this is the big one)"
+    download "$url" "${compat}/.ge-proton-download.tar.gz" || return 1
+    tar -xzf "${compat}/.ge-proton-download.tar.gz" -C "$compat" || return 1
+    rm -f "${compat}/.ge-proton-download.tar.gz"
+    return 0
 }
 
 say "Looking for a Proton runner… (Steam / Faugus / Lutris / Bottles / Heroic)"
 find_protons
-[ "${#PROTONS[@]}" -gt 0 ] || die "no Proton runner found. First install one: in Faugus open Runners and download e.g. GE-Proton, or via Steam > Settings > Compatibility. Then re-run this command." 2
+if [ "${#PROTONS[@]}" -eq 0 ]; then
+    maybe_download_runner && find_protons
+fi
+[ "${#PROTONS[@]}" -gt 0 ] || die "no Proton runner found. Install one first: in Faugus open Runners and download e.g. GE-Proton, or via Steam > Settings > Compatibility. Then re-run this command." 2
 PROTON="$(pick 'Found these Proton runners — which should run AyoDance?' "${PROTONS[@]}")"
 say "Runner: $PROTON"
+RUNNER_NAME="$(basename "$PROTON")"
 
 # --------------------------------------------------------------------- game
 valid_game() { [ -f "$1/Audition.exe" ] && [ -f "$1/patcher.exe" ] && [ -f "$1/TaskKeyHookWD.dll" ]; }
@@ -292,7 +314,7 @@ if [ "$DRYRUN" = "1" ]; then
     echo "DRY RUN — would now:"
     echo "  1. patch Proton ntdll in: $PROTON"
     echo "  2. install proxy into:    $GAME"
-    echo "  3. point Faugus entry at runner '$(basename "$PROTON")' + PROTON_USE_WINED3D=1 (if Faugus present and closed)"
+    echo "  3. create 'proton-ayodance-test' shortcut to it (if missing), point Faugus at it + PROTON_USE_WINED3D=1"
     echo "Nothing was changed."
     exit 0
 fi
@@ -300,6 +322,18 @@ fi
 # -------------------------------------------------------------------- patch
 say "Patching Proton ntdll (one-time, signature-verified, backup kept)…"
 "$PATCH_SH" "$PROTON" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
+
+# Our verified runner "proton-ayodance-test" is nothing but a patched
+# stock Wineland copy, so instead of shipping 1.7 GB we alias the name:
+# a symlink in compatibilitytools.d pointing at the patched runner.
+# Faugus/Steam list it by that name and future runs prefer it.
+if [ "$RUNNER_NAME" != "proton-ayodance-test" ]; then
+    ALIAS="$HOME/.local/share/Steam/compatibilitytools.d/proton-ayodance-test"
+    if [ ! -e "$ALIAS" ] && prompt_yn "Create the 'proton-ayodance-test' shortcut to this patched runner? (instant symlink, no copy)" 1; then
+        mkdir -p "$(dirname "$ALIAS")" && ln -s "$PROTON" "$ALIAS" && RUNNER_NAME="proton-ayodance-test"
+        say "Created $ALIAS -> $PROTON"
+    fi
+fi
 
 # ------------------------------------------------------------------ install
 say "Installing proxy DLL into the game folder (original preserved)…"
@@ -309,10 +343,10 @@ say "Installing proxy DLL into the game folder (original preserved)…"
 FAUGUS_JSON="$HOME/.local/share/faugus-launcher/games.json"
 if [ -f "$FAUGUS_JSON" ]; then
     if pgrep -f "faugus[.]launcher|faugus[.]runner" >/dev/null 2>&1; then
-        warn "Faugus is currently running, so I won't edit its config. In Faugus: Edit your AyoDance game → Runner = $(basename "$PROTON"), Launch Arguments = PROTON_USE_WINED3D=1."
+        warn "Faugus is currently running, so I won't edit its config. In Faugus: Edit your AyoDance game → Runner = $RUNNER_NAME, Launch Arguments = PROTON_USE_WINED3D=1."
     elif prompt_yn "Point your Faugus AyoDance entry at the patched runner + PROTON_USE_WINED3D=1? (a backup is written first)" 1; then
         cp -f "$FAUGUS_JSON" "${FAUGUS_JSON}.bak-ayodance-easy"
-        python3 - "$FAUGUS_JSON" "$(basename "$PROTON")" "$GAME" <<'PYEOF' || warn "Faugus config update failed; please set it in the GUI (Runner = patched proton, Launch Arguments includes PROTON_USE_WINED3D=1)."
+        python3 - "$FAUGUS_JSON" "$RUNNER_NAME" "$GAME" <<'PYEOF' || warn "Faugus config update failed; please set it in the GUI (Runner = patched proton, Launch Arguments includes PROTON_USE_WINED3D=1)."
 import json, sys
 path, runner, game_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 data = json.load(open(path))
