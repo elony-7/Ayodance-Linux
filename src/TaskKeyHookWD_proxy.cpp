@@ -642,17 +642,35 @@ static void WINAPI HookPostQuitExport(int code)
     LogRaw(line);
 }
 
+typedef BOOL (WINAPI *pfnDestroyWindow)(HWND);
+static pfnDestroyWindow g_realDestroyWindow;
+
 static BOOL WINAPI HookDestroyWindow(HWND hwnd)
 {
-    char line[160];
+    char line[192];
     char *p = line;
     DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    HMODULE mod = NULL;
+    BOOL from_wined3d = GetModuleHandleExA(4, (LPCSTR)(ULONG_PTR)caller, &mod) &&
+                        mod == GetModuleHandleA("wined3d.dll");
 
     p = Put(p, "AYODANCE_SHIM  DestroyWindow(");
     p = PutHex(p, (DWORD)(ULONG_PTR)hwnd);
     p = Put(p, ") caller=");
     p = PutHex(p, caller);
-    p = Put(p, " SWALLOWED\n");
+    if (!from_wined3d && g_realDestroyWindow) {
+        /* Game's own window: destroy for real so the login->lobby device
+         * recreation sees a fresh window and CreateDevice succeeds.  Only
+         * wined3d's swapchain fake-window destroys stay swallowed (those
+         * triggered the dead-command-stream teardown class). */
+        BOOL r;
+        p = Put(p, " FORWARDED\n");
+        *p = 0;
+        LogRaw(line);
+        r = g_realDestroyWindow(hwnd);
+        return r;
+    }
+    p = Put(p, " SWALLOWED (wined3d fake window)\n");
     *p = 0;
     LogRaw(line);
     return TRUE;
@@ -808,6 +826,8 @@ static void InstallQuitHooks(void)
 
     if (!u) return;
     PatchExport(u, "PostQuitMessage", (void *)HookPostQuitExport);
+    g_realDestroyWindow = (pfnDestroyWindow)MakeTrampolineVar(
+        (void *)GetProcAddress(u, "DestroyWindow"));
     PatchExport(u, "DestroyWindow", (void *)HookDestroyWindow);
     InstallMsgHooks(u);
 }
@@ -2566,7 +2586,27 @@ static void InstallSbHooks(void *sb);
 
 static unsigned WINAPI HookDevRelease(void *self)
 {
-    unsigned r = g_o_dev_release(self);
+    static int pin = -1;
+    unsigned r;
+    if (pin < 0) {
+        char flag[8];
+        pin = GetEnvironmentVariableA("AYODANCE_PINDEVICE", flag, sizeof(flag)) ? 1 : 0;
+    }
+    if (pin && self && !IsBadReadPtr(self, 4)) {
+        /* Keep the d3d9 device object alive across Audition's transition
+         * release-to-zero: AddRef first so the forwarded Release never
+         * reaches 0.  Audition reuses the same device object afterwards
+         * (its global is never updated to a new device in traces). */
+        void **vt = *(void ***)self;
+        static unsigned pinned_logged;
+        if (vt && !IsBadReadPtr(vt, 8) && vt[1]) {
+            typedef unsigned (WINAPI *pfnAddRef)(void *);
+            ((pfnAddRef)vt[1])(self);
+            if (pinned_logged++ < 8)
+                OutputDebugStringA("AYODANCE_SHIM  device pinned (pre-AddRef)\n");
+        }
+    }
+    r = g_o_dev_release(self);
     DevTrack *d = FindDev(self, TRUE);
     if (d) {
         d->last_release_t = TraceNow();
