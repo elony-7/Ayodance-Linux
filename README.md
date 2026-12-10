@@ -74,6 +74,28 @@ lobby renders and stays up; protocol packets keep flowing in-lobby
 
 ## Installation (end users)
 
+### Fastest way — one command
+
+Paste this in a terminal; it downloads the latest release, finds your
+Proton runner and AyoDance install automatically (asks only if there's
+a choice), patches/installs everything, and points your Faugus entry
+at the right runner:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux/master/scripts/install-easy.sh | bash
+```
+
+Prerequisites: internet, a Proton runner installed (Steam/Faugus/etc.),
+and AyoDance already installed somewhere (if it isn't found, the script
+tells you exactly what to install first and to re-run). Preview only:
+
+```bash
+AYODANCE_EASY_DRYRUN=1 AYODANCE_EASY_ASSUME_YES=1 \
+  bash <(curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux/master/scripts/install-easy.sh)
+```
+
+Manual steps (what the script does for you) follow.
+
 ### 1. Patch your Proton runner (one time, per Proton build)
 
 ```bash
