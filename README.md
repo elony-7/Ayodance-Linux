@@ -27,10 +27,10 @@ No game binaries, memory dumps, or logs are part of this repository — see
   establishes and the **CAPTCHA (“code”) image + code are delivered**
 - ✅ Correct credentials + CAPTCHA are accepted by the server and the client
   advances into post-login scene setup
-- ✅ **Lobby reached and stable in-session** (2026-12-11): after login the
-  client enters the lobby, renders, and stays connected with the packet
-  exchange flowing (see “Known-working configuration” below and
-  `docs/REVERSE_ENGINEERING.md` §11)
+- ✅ **Lobby reached and playing** (2026-12-11, user-confirmed in a
+  zero-env Faugus session): after login the client enters the lobby,
+  renders, stays connected, and gameplay works (see “Known-working
+  configuration” below and `docs/REVERSE_ENGINEERING.md` §11)
 - ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; long
   in-lobby sessions are still being verified
 
