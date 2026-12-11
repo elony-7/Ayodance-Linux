@@ -73,14 +73,8 @@ static BOOL EnvDefaultOn(const char *on_name, const char *off_name)
  * AYODANCE_NOHOOK=1 skips loading the real module (diagnostic A/B).
  */
 
-typedef int (__cdecl *pfn_IsKbdDisabled)(void);
-typedef int (__cdecl *pfn_T3KbdDisable)(int, int);
-
 typedef USHORT (WINAPI *pfn_capture)(DWORD, DWORD, PVOID *, PDWORD);
 
-static HMODULE g_real;
-static pfn_IsKbdDisabled real_IsKbdDisabled;
-static pfn_T3KbdDisable real_T3KbdDisable;
 
 static char *Put(char *p, const char *s);
 static char *PutHex(char *p, DWORD v);
@@ -4930,29 +4924,6 @@ static LONG CALLBACK ShimHandlerInner(PEXCEPTION_POINTERS ExceptionInfo)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static void LoadRealModule(HINSTANCE self)
-{
-    char path[MAX_PATH];
-    char *slash;
-
-    if (!GetModuleFileNameA(self, path, MAX_PATH)) return;
-
-    slash = path;
-    for (char *p = path; *p; p++) if (*p == '\\' || *p == '/') slash = p + 1;
-
-    lstrcpyA(slash, "TaskKeyHookWD_real.dll");
-
-    g_real = LoadLibraryA(path);
-    if (!g_real) {
-        OutputDebugStringA("AYODANCE_SHIM  real DLL load failed\n");
-        return;
-    }
-
-    real_IsKbdDisabled  = (pfn_IsKbdDisabled)GetProcAddress(g_real, "?Is_KBD_Disabled@@YAHXZ");
-    real_T3KbdDisable   = (pfn_T3KbdDisable)GetProcAddress(g_real, "?T3_KBD_Disable@@YAHHH@Z");
-    OutputDebugStringA("AYODANCE_SHIM  real DLL loaded\n");
-}
-
 /* ---------------------------------------------------------------------------
  * Device immortality.
  *
@@ -5159,6 +5130,37 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_ATTACH) {
         char flag[8];
 
+        /* This DLL lives in the Proton runner as dwmapi.dll (exports
+         * forwarded to dwmapi_orig), so Wine loads it into many processes.
+         * Only initialize inside Audition.exe; everything else pass-through. */
+        {
+            char path[MAX_PATH];
+            const char *base = path;
+            DWORD n = GetModuleFileNameA(NULL, path, sizeof(path));
+            if (n) {
+                const char *q;
+                for (q = path; *q; q++)
+                    if (*q == '\\' || *q == '/') base = q + 1;
+                /* case-insensitive compare with "Audition.exe" */
+                static const char want[] = "audition.exe";
+                unsigned i;
+                int match = 1;
+                for (i = 0; want[i]; i++) {
+                    char c = base[i];
+                    if (c >= 'A' && c <= 'Z') c += 32;
+                    if (c != want[i]) { match = 0; break; }
+                }
+                if (match && base[i] == 0) goto game_process;
+            }
+            {
+                typedef void (WINAPI *pfn_ODS)(LPCSTR);
+                pfn_ODS ods = (pfn_ODS)(ULONG_PTR)GetProcAddress(
+                    GetModuleHandleA("kernel32.dll"), "OutputDebugStringA");
+                if (ods) ods("AYODANCE_SHIM dwmapi.dll loaded (non-game process, inert)\n");
+            }
+            return TRUE;
+        }
+game_process:
         DisableThreadLibraryCalls(hinst);
         OutputDebugStringA("AYODANCE_SHIM  loaded\n");
         AddVectoredExceptionHandler(1, ShimHandler);
@@ -5178,23 +5180,13 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         InstallTraceHooks();
 
         if (GetEnvironmentVariableA("AYODANCE_NOHOOK", flag, sizeof(flag))) {
-            OutputDebugStringA("AYODANCE_SHIM  AYODANCE_NOHOOK set, skipping real module\n");
+            OutputDebugStringA("AYODANCE_SHIM  AYODANCE_NOHOOK set, skipping xign trace hooks\n");
             return TRUE;
         }
 
-        LoadRealModule(hinst);
         InstallXignTraceHooks();
     }
 
     return TRUE;
 }
 
-int Is_KBD_Disabled(void)
-{
-    return real_IsKbdDisabled ? real_IsKbdDisabled() : 0;
-}
-
-int T3_KBD_Disable(int a, int b)
-{
-    return real_T3KbdDisable ? real_T3KbdDisable(a, b) : 0;
-}

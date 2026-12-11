@@ -9,13 +9,19 @@ The project ships two small, reversible changes:
    (`scripts/patch-proton-ntdll.sh`). Audition calls `NtFreeVirtualMemory`
    with a misaligned `MEM_RELEASE` address; Wine rejects it and the game
    exits during startup. The patch removes that one alignment check.
-2. **A proxy `TaskKeyHookWD.dll`** (`src/TaskKeyHookWD_proxy.cpp`) that sits
-   where the game's XIGNCODE3 keyboard-hook module normally loads. It loads the
-   genuine module (`TaskKeyHookWD_real.dll`) unchanged and repairs, in-process,
-   the handful of places where Wine/Proton behaviour diverges from Windows:
-   the protected module's manual mapping under Wine, D3D9 device-parent
-   table corruption, device teardown ordering, and a few null-deref sites in
-   post-login scene setup. The original DLL is always preserved for rollback.
+2. **A `dwmapi.dll` shim inside the Proton runner** (single-file C++ in
+   `src/TaskKeyHookWD_proxy.cpp`). Its
+   84 exports (37 named + 47 ordinal) forward to `dwmapi_orig.dll` beside it (a forwards-only
+   64-bit stub sits in `x86_64-windows/` so the global `dwmapi=n`
+   override doesn't break 64-bit processes like `umu.exe`→`msi.dll`);
+   the shim proper
+   activates only inside `Audition.exe` (process guard in `DllMain`) and
+   repairs, in-process, the handful of places where Wine/Proton behaviour
+   diverges from Windows: the protected module's manual mapping under
+   Wine, D3D9 device-parent table corruption, device teardown ordering,
+   and a few null-deref sites in post-login scene setup.
+   **Zero files inside the game folder are ever added, renamed, or
+   modified** — everything lives in the runner (`Proton-Ayodance`).
 
 No game binaries, memory dumps, or logs are part of this repository.
 
@@ -30,6 +36,15 @@ No game binaries, memory dumps, or logs are part of this repository.
   zero-env Faugus session): after login the client enters the lobby,
   renders, stays connected, and gameplay works (see “Known-working
   configuration” below)
+- ✅ **dwmapi port built & verified offline** (2026-12-12): clean build,
+  all 84 exports forward correctly; in-game verification pending
+- ✅ **Runner-contained `dwmapi.dll` architecture verified** (2026-12-12):
+  the shim lives in the Proton runner (`Proton-Ayodance`) with zero
+  game-folder changes. (An earlier `version.dll` carrier loaded too
+  late — post-unpack — for the SysEnter hook; `dwmapi.dll` is statically
+  imported by `Audition.exe` and loads at import time like the old
+  proxy did. Verified in-game: stub calls, `LightEnable` CURRENT,
+  packets + ops repairs flowing.)
 - ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; long
   in-lobby sessions are still being verified
 
@@ -66,9 +81,9 @@ lobby renders and stays up; protocol packets keep flowing in-lobby
 
 - A working Wine/Proton setup for AyoDance (Steam, Faugus Launcher, or Lutris)
   with a 32-bit-capable Proton runner you can patch (see below).
-- To build from source: `i686-w64-mingw32-g++`
-  (Debian/Ubuntu: `sudo apt install g++-mingw-w64-i686`; Fedora:
-  `sudo dnf install mingw32-gcc-c++`).
+- To build from source: MinGW-w64 i686 g++ and x86_64 gcc
+  (Debian/Ubuntu: `g++-mingw-w64-i686 gcc-mingw-w64-x86-64`;
+  Fedora: `mingw32-gcc-c++ mingw64-gcc-c++`; Arch: `mingw-w64-gcc`).
 - Or download a prebuilt `TaskKeyHookWD.dll` from GitHub Releases.
 
 ## Installation (end users)
@@ -114,18 +129,27 @@ file). Undo with `--restore`:
 ./scripts/patch-proton-ntdll.sh /path/to/your-proton-directory --restore
 ```
 
-### 2. Build (or take the release DLL) and install the proxy
+### 2. Build (or take the release DLL) and install into the runner
 
 ```bash
 ./scripts/build.sh            # or: make
-./scripts/install.sh /path/to/AyoDance
+./scripts/install.sh /path/to/your-proton-directory
 ```
 
-`install.sh` preserves the genuine module DLL as
-`TaskKeyHookWD.before.dll`, renames the original to
-`TaskKeyHookWD_real.dll` (which the proxy loads at runtime), and copies the
-proxy into place. It refuses to run if the folder doesn't look like an
-AyoDance install.
+`install.sh` runs `patch-proton.sh`: the `ntdll.so` fix above plus the
+`dwmapi.dll` shim installed into `files/lib/wine/i386-windows/` (stock
+`dwmapi.dll` backed up as `dwmapi.dll.bak`, copied to
+`dwmapi_orig.dll` for forwarding) and a default
+`WINEDLLOVERRIDES += dwmapi=n` injected into the runner's `proton`
+launch script. Existing Wine prefixes discovered on this machine
+(Faugus library, default Faugus/Lutris paths) get the shim synced into
+their `syswow64/` too, so a stale stock `dwmapi.dll` there can never
+shadow it; the runner `version` file is also touched so Proton refreshes
+older prefixes on next launch. The game folder is never touched.
+(Upgrading from the
+old game-folder proxy release? Run
+`scripts/uninstall.sh --restore-game <ayodance-dir>` once to restore
+the genuine `TaskKeyHookWD.dll` and remove the renamed copy.)
 
 ### 3. Play (Faugus — no command line per run)
 
@@ -134,35 +158,50 @@ AyoDance install.
    - **Path:** `<AyoDance dir>/patcher.exe` — *not* `Audition.exe`
      (the patcher supplies the `/T3ENTER` token the game needs)
    - **Prefix:** a fresh/empty folder, e.g. `~/Faugus/Ayodance`
-   - **Runner:** `Proton-Ayodance` — the name the installer creates
+   - **Runner:** `Proton-Ayodance` — the Rust build's runner name
      (a shortcut to your patched runner in
-     `~/.local/share/Steam/compatibilitytools.d/`; if Faugus was open
-     during install, restart it so the list refreshes)
-   - **Launch Arguments:** `PROTON_USE_WINED3D=1` — this is the only
-     variable needed; all AyoDance fixes are on by default
+     `~/.local/share/Steam/compatibilitytools.d/`, distinct from the
+     C++ build's `Proton-Ayodance`; restart Faugus after install so
+     the list refreshes)
+   - **Launch Arguments:** `PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=dwmapi=n`
+     — all AyoDance fixes are on by default (`dwmapi=n` is also
+     injected into the runner's `proton` script by the installer)
 2. Click **Play**, then **Start** on the patcher, and log in as usual.
 
-That's it — no `AYODANCE_*` variables, no terminal on game day. The two
-one-time terminal steps above are only needed once per Proton build /
-game install. (Manual equivalent of `install.sh` in a file manager:
-rename `TaskKeyHookWD.dll` → `TaskKeyHookWD_real.dll`, keep a copy as
-`TaskKeyHookWD.before.dll`, then copy the proxy in as `TaskKeyHookWD.dll`.)
+That's it — no `AYODANCE_*` variables, no terminal on game day. The
+one-time terminal steps above are only needed once per Proton runner.
 
 ### Uninstall / rollback
 
 ```bash
-./scripts/uninstall.sh /path/to/AyoDance
+./scripts/uninstall.sh /path/to/your-proton-directory
+# upgrading from the old game-folder proxy? also run:
+./scripts/uninstall.sh --restore-game /path/to/AyoDance
 ```
 
-This restores the genuine `TaskKeyHookWD.dll` from backup and removes the
-renamed copy. Run the Proton patch script with `--restore` to undo step 1.
+No checkout handy? Download the release tarball and run its uninstaller
+(create the extract dir first — `tar -C` requires it to exist):
+
+```bash
+mkdir -p /tmp/ayodance-rust-uninstall
+curl -fsSL https://github.com/elony-7/Ayodance-Linux/releases/download/v0.3.0/ayodance-linux-0.3.0.tar.gz -o /tmp/ayodance-rust.tar.gz
+tar -xzf /tmp/ayodance-rust.tar.gz -C /tmp/ayodance-rust-uninstall
+/tmp/ayodance-rust-uninstall/ayodance-linux-0.3.0/scripts/uninstall.sh ~/.local/share/Steam/compatibilitytools.d/Proton-Ayodance --prefix ~/Faugus/Ayodance
+```
+
+(Adjust the tarball version to the latest release. The uninstaller also
+removes the `Proton-Ayodance` shortcut symlink if present.)
+
+This restores the runner fully (`ntdll.so`, stock `dwmapi.dll`, original
+`proton` launch script; `dwmapi_orig.dll` removed), and with
+`--restore-game` puts back the genuine `TaskKeyHookWD.dll`.
 
 ## Developer workflow
 
 ```bash
 ./scripts/dev-run.sh /tmp/ayodance-shim/run-001 AYODANCE_NETLOG=1
-# builds, deploys the proxy to the game dir, kills the prefix wineserver,
-# launches patcher.exe via umu-run; logs land in the given dir and
+# kills the prefix wineserver, launches patcher.exe via umu-run;
+# logs land in the given dir and
 # /tmp/opencode/ayodance-shim/shim.log
 ```
 
@@ -179,7 +218,7 @@ after it (same convention as the old `run.sh`). Key knobs:
 | `AYODANCE_DECREF_ALWAYS=1` | off | Swallow device decrefs forever instead of startup-only |
 | `AYODANCE_SYNCCONNECT=1` | off | Debug: synchronous-connect shim (breaks the working native flow — leave off) |
 | `AYODANCE_UNWRAP=1` | off | Debug: log `pDevice` at D3DX texture calls |
-| `AYODANCE_NOHOOK=1` | off | Don't load the genuine module (diagnostic A/B) |
+| `AYODANCE_NOHOOK=1` | off | Skip the XIGNCODE trace hooks after install (diagnostic A/B) |
 | `PROTON_USE_WINED3D=0` | `1` | Use DXVK instead of wined3d (experimental; see docs) |
 
 ## Release packaging
@@ -192,7 +231,8 @@ after it (same convention as the old `run.sh`). Key knobs:
 ## Repository layout
 
 ```
-src/        proxy DLL source (single-file C++, .def)
+src/        proxy DLL source (single-file C++, dwmapi.def)
+shim64/     64-bit dwmapi forwarder stub (dwmapi64.c + dwmapi.def)
 scripts/    build / patch-proton / install / uninstall / dev-run / package
 build/      compiled output (git-ignored)
 dist/       release tarballs (git-ignored)

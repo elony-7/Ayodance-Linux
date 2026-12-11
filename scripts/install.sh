@@ -1,40 +1,37 @@
 #!/bin/bash
-# Install the proxy DLL into an AyoDance directory.
-#   Usage: scripts/install.sh <path-to-ayodance-dir> [path-to-proxy-dll]
-# The original TaskKeyHookWD.dll is preserved as TaskKeyHookWD.before.dll
-# and renamed to TaskKeyHookWD_real.dll (the proxy loads it).  Safe to re-run.
+# Prepare a Proton runner for AyoDance: ntdll fix + dwmapi.dll shim.
+# Nothing inside the game folder is ever touched.
+#   Usage: scripts/install.sh <path-to-proton-dir> [path-to-built-dwmapi.dll] [--dll64 <64-bit-stub>] [--prefix <wine-prefix> ...]
+# --prefix syncs the shim into an existing Wine prefix's syswow64
+# (repeatable); without it, existing prefixes may keep a stale stock
+# dwmapi.dll that shadows the runner shim.
 set -eu
 
-GAME="${1:?usage: install.sh <ayodance-dir> [proxy-dll]}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SRC="${2:-$ROOT/build/TaskKeyHookWD.dll}"
+PROTON=""; DLL=""; DLL64=""; PREFIXES=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prefix) PREFIXES+=("${2:?--prefix needs a path}"); shift 2 ;;
+        --dll64) DLL64="${2:?--dll64 needs a path}"; shift 2 ;;
+        -*) echo "error: unknown option $1" >&2; exit 2 ;;
+        *) if [ -z "$PROTON" ]; then PROTON="$1";
+           elif [ -z "$DLL" ]; then DLL="$1";
+           else echo "error: unexpected argument $1" >&2; exit 2; fi
+           shift ;;
+    esac
+done
+[ -n "$PROTON" ] || { echo "usage: install.sh <proton-dir> [dwmapi.dll] [--prefix <prefix> ...]" >&2; exit 2; }
+DLL="${DLL:-$ROOT/build/dwmapi.dll}"
 
-[ -f "$GAME/Audition.exe" ] || { echo "error: $GAME/Audition.exe not found; is this the AyoDance folder?" >&2; exit 1; }
-[ -f "$SRC" ] || { echo "error: proxy DLL not found at $SRC (run scripts/build.sh first)" >&2; exit 1; }
-[ -f "$GAME/TaskKeyHookWD.dll" ] || { echo "error: $GAME/TaskKeyHookWD.dll not found" >&2; exit 1; }
+[ -d "$PROTON" ] || { echo "error: not a directory: $PROTON" >&2; exit 1; }
+[ -f "$DLL" ] || { echo "error: dwmapi.dll not found at $DLL (run scripts/build.sh first)" >&2; exit 1; }
 
-orig="$GAME/TaskKeyHookWD.dll"
-real="$GAME/TaskKeyHookWD_real.dll"
-bak="$GAME/TaskKeyHookWD.before.dll"
-size=$(stat -c%s "$orig")
-
-if [ ! -f "$real" ]; then
-    # Heuristic: the genuine module is 124232 bytes; our proxy is far smaller.
-    if [ "$size" -lt 100000 ]; then
-        echo "error: $orig looks like a proxy already, but ${real##*/} is missing." >&2
-        echo "Restore the genuine DLL first, then re-run install." >&2
-        exit 1
-    fi
-    [ -f "$bak" ] || cp -p "$orig" "$bak"
-    mv "$orig" "$real"
-    echo "preserved original -> TaskKeyHookWD_real.dll (backup: TaskKeyHookWD.before.dll)"
+ARGS=()
+for pfx in "${PREFIXES[@]}"; do ARGS+=(--prefix "$pfx"); done
+if [ -n "$DLL64" ]; then
+    "$ROOT/scripts/patch-proton.sh" "$PROTON" --dll "$DLL" --dll64 "$DLL64" "${ARGS[@]}"
 else
-    echo "original module already preserved as TaskKeyHookWD_real.dll"
-    [ -f "$bak" ] || cp -p "$real" "$bak"
+    "$ROOT/scripts/patch-proton.sh" "$PROTON" --dll "$DLL" "${ARGS[@]}"
 fi
-
-cp -f "$SRC" "$GAME/TaskKeyHookWD.dll"
-chmod 644 "$GAME/TaskKeyHookWD.dll"
-echo "installed proxy -> $GAME/TaskKeyHookWD.dll"
-echo "next: patch your Proton runner (scripts/patch-proton-ntdll.sh <proton-dir>),"
-echo "then launch the game through your launcher and click Start on the patcher."
+echo "done. Launch the game through your launcher (runner: $(basename "$PROTON"),"
+echo "launch args include PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=dwmapi=n), click Start."
