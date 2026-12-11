@@ -64,9 +64,12 @@ pick() {
     local label="$1"; shift
     local n=$# i=1 choice=""
     if [ "$n" = "1" ] || [ "$ASSUME_YES" = "1" ]; then printf '%s' "$1"; return 0; fi
-    printf '\n%s\n' "$label"
-    for it in "$@"; do printf '  %d) %s\n' "$i" "$it"; i=$((i + 1)); done
-    printf 'Choose [1]: '
+    # List + prompt go to stderr: stdout is captured by $(pick) for the result.
+    {
+        printf '\n%s\n' "$label"
+        for it in "$@"; do printf '  %d) %s\n' "$i" "$it"; i=$((i + 1)); done
+        printf 'Choose [1]: '
+    } >&2
     read -r choice || choice=""
     case "$choice" in
         ''|*[!0-9]*) choice=1 ;;
@@ -236,6 +239,16 @@ find_protons() {
         done
     done
     PROTONS=("${TOOLS_A[@]}" "${TOOLS_V[@]}" "${TOOLS_W[@]}" "${TOOLS_B[@]}" "${TOOLS_C[@]}")
+    # Dedupe by resolved path (e.g. ~/.steam root symlinks the same runners).
+    {
+        declare -A _seen=()
+        _dedup=()
+        for _d in "${PROTONS[@]}"; do
+            _r="$(readlink -f "$_d" 2>/dev/null || printf '%s' "$_d")"
+            if [ -z "${_seen[$_r]:-}" ]; then _seen[$_r]=1; _dedup+=("$_d"); fi
+        done
+        PROTONS=("${_dedup[@]}")
+    }
 }
 
 say "Looking for a Proton runner… (Steam / Faugus / Lutris / Bottles / Heroic)"
