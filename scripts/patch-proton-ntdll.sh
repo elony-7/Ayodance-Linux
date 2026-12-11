@@ -18,6 +18,11 @@
 # the backup back.
 set -eu
 
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    echo "Usage: scripts/patch-proton-ntdll.sh <proton-dir> [--restore]"
+    echo "Applies (or with --restore, reverts) the 5-byte ntdll.so Themida fix in a Proton runner."
+    exit 0
+fi
 PROTON="${1:?usage: patch-proton-ntdll.sh <proton-dir> [--restore]}"
 MODE="${2:-patch}"
 
