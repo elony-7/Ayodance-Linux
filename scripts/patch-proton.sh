@@ -216,6 +216,12 @@ if [ "$MODE" = "--restore" ]; then
         echo "restored $dir/version.dll from backup (migration cleanup)"
     done
     [ -f "$PROTON/version" ] && touch "$PROTON/version"
+    # If invoked via the installer's shortcut symlink, remove the shortcut
+    # itself so the runner name disappears from launcher dropdowns.
+    if [ -L "$PROTON" ]; then
+        rm -f "$PROTON"
+        echo "removed runner shortcut: $PROTON"
+    fi
     exit 0
 fi
 
