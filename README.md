@@ -251,10 +251,6 @@ distributed here.
   on that runner, or re-run the one-liner installer). The shim lives in
   the runner (`dwmapi.dll` + `dwmapi_orig.dll` in `i386-windows/`), not
   in the game folder.
-- **Flashing or blue-tinted colors during gameplay**: replace the Launch
-  Arguments in your launcher entry with the DXVK presentation block
-  (keep any other tokens you already have):
-  `PROTON_USE_WINED3D=0 MESA_VK_WSI_PRESENT_MODE=immediate DXVK_CONFIG="d3d9.presentInterval=0;d3d9.deferSurfaceCreation=True;d3d9.extraFrontbuffer=True;d3d9.invariantPosition=True" WINEDLLOVERRIDES=dwmapi=n`
 - **“Error terdeteksi / Please try after N seconds” dialog**: expected during
   the first seconds on the login screen (a local countdown state machine);
   click OK and continue. It does not block login.

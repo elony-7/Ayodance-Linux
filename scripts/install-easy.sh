@@ -393,20 +393,9 @@ for g in games:
     title = str(g.get("title", "")).lower()
     if p.endswith("patcher.exe") and ("ayodance" in title or "audition" in title or "ayodance" in p.lower()):
         g["runner"] = runner
-        out, dllovr = [], ""
-        for a in str(g.get("launch_arguments", "")).split():
-            if a.startswith("PROTON_USE_WINED3D="):
-                out.append("PROTON_USE_WINED3D=1")
-            elif a.startswith("WINEDLLOVERRIDES="):
-                dllovr = a.split("=", 1)[1]
-            else:
-                out.append(a)
-        if "PROTON_USE_WINED3D=1" not in out:
-            out.append("PROTON_USE_WINED3D=1")
-        parts = [t for t in re.split(r"[,;]", dllovr) if t and not t.startswith(("dwmapi=", "version="))]
-        parts.append("dwmapi=n")
-        out.append("WINEDLLOVERRIDES=" + ",".join(parts))
-        g["launch_arguments"] = " ".join(out)
+        # End-user launch args are exactly these two (no PROTON_LOG: it
+        # only fills the disk with multi-MB steam logs during gameplay).
+        g["launch_arguments"] = "PROTON_USE_WINED3D=1 WINEDLLOVERRIDES=dwmapi=n"
         changed += 1
 if changed:
     json.dump(data, open(path, "w"), indent=4)
