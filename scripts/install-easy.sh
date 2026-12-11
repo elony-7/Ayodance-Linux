@@ -29,7 +29,15 @@ DRYRUN="${AYODANCE_EASY_DRYRUN:-0}"
 ASSUME_YES="${AYODANCE_EASY_ASSUME_YES:-0}"
 
 # When piped (curl | bash) stdin is the script itself; prompts need the tty.
-if [ ! -t 0 ] && { true </dev/tty; } 2>/dev/null; then exec </dev/tty; fi
+# Slurp the piped script to a temp file and re-exec it with the terminal
+# as stdin. (Redirecting fd 0 mid-parse makes curl die with
+# "Failure writing output to destination" and can truncate the script.)
+if [ ! -t 0 ] && [ -p /dev/stdin ] && { true </dev/tty; } 2>/dev/null \
+   && [ -z "${AYODANCE_EASY_BOOTSTRAPPED:-}" ]; then
+    _easy_tmp="$(mktemp)" || exit 1
+    cat > "$_easy_tmp"
+    AYODANCE_EASY_BOOTSTRAPPED=1 exec bash "$_easy_tmp" </dev/tty
+fi
 
 say()  { printf '\n==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
