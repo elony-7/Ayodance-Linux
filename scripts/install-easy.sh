@@ -215,7 +215,7 @@ find_protons() {
             so="$(proton_so "$d")" || continue
             if [ "$(runner_version "$d")" = "$VERIFIED_VERSION" ]; then
                 case "${d##*/}" in
-                    *ayodance*) TOOLS_A+=("$d") ;;
+                    *[Aa]yodance*) TOOLS_A+=("$d") ;;
                     *) TOOLS_V+=("$d") ;;
                 esac
             else
@@ -318,7 +318,7 @@ if [ "$DRYRUN" = "1" ]; then
     echo "DRY RUN — would now:"
     echo "  1. patch Proton ntdll in: $PROTON"
     echo "  2. install proxy into:    $GAME"
-    echo "  3. create 'proton-ayodance-fix' shortcut to it (if missing), point Faugus at it + PROTON_USE_WINED3D=1"
+    echo "  3. create 'Proton-Ayodance' shortcut to it (if missing), point Faugus at it + PROTON_USE_WINED3D=1"
     echo "Nothing was changed."
     exit 0
 fi
@@ -327,15 +327,24 @@ fi
 say "Patching Proton ntdll (one-time, signature-verified, backup kept)…"
 "$PATCH_SH" "$PROTON" || die "patch refused for $PROTON (its ntdll differs from the verified build). Pick a different runner and re-run, or set PROTON_DIR=<other runner>." 4
 
-# Our verified runner "proton-ayodance-fix" is nothing but a patched
+# Our verified runner "Proton-Ayodance" is nothing but a patched
 # stock Wineland copy, so instead of shipping 1.7 GB we alias the name:
 # a symlink in compatibilitytools.d pointing at the patched runner.
 # Faugus/Steam list it by that name and future runs prefer it.
-if [ "$RUNNER_NAME" != "proton-ayodance-fix" ]; then
-    ALIAS="$HOME/.local/share/Steam/compatibilitytools.d/proton-ayodance-fix"
-    if [ ! -e "$ALIAS" ] && prompt_yn "Create the 'proton-ayodance-fix' shortcut to this patched runner? (instant symlink, no copy)" 1; then
-        mkdir -p "$(dirname "$ALIAS")" && ln -s "$PROTON" "$ALIAS" && RUNNER_NAME="proton-ayodance-fix"
+if [ "$RUNNER_NAME" != "Proton-Ayodance" ]; then
+    ALIAS="$HOME/.local/share/Steam/compatibilitytools.d/Proton-Ayodance"
+    if [ ! -e "$ALIAS" ] && prompt_yn "Create the 'Proton-Ayodance' shortcut to this patched runner? (instant symlink, no copy)" 1; then
+        mkdir -p "$(dirname "$ALIAS")" && ln -s "$PROTON" "$ALIAS" && RUNNER_NAME="Proton-Ayodance"
         say "Created $ALIAS -> $PROTON"
+    elif [ -e "$ALIAS" ]; then
+        # Alias already exists: use the canonical name for Faugus only if
+        # it points at the runner we just patched, or is itself patched.
+        _aso="$(proton_so "$ALIAS" 2>/dev/null || true)"
+        if [ -L "$ALIAS" ] && [ "$(readlink -f "$ALIAS")" = "$(readlink -f "$PROTON")" ]; then
+            RUNNER_NAME="Proton-Ayodance"
+        elif [ -n "$_aso" ] && proton_is_patched "$_aso"; then
+            RUNNER_NAME="Proton-Ayodance"
+        fi
     fi
 fi
 
