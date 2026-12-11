@@ -28,15 +28,16 @@ WORK="${XDG_DATA_HOME:-$HOME/.local/share}/ayodance-linux-easy"
 DRYRUN="${AYODANCE_EASY_DRYRUN:-0}"
 ASSUME_YES="${AYODANCE_EASY_ASSUME_YES:-0}"
 
-# When piped (curl | bash) stdin is the script itself; prompts need the tty.
-# Slurp the piped script to a temp file and re-exec it with the terminal
-# as stdin. (Redirecting fd 0 mid-parse makes curl die with
-# "Failure writing output to destination" and can truncate the script.)
-if [ ! -t 0 ] && [ -p /dev/stdin ] && { true </dev/tty; } 2>/dev/null \
-   && [ -z "${AYODANCE_EASY_BOOTSTRAPPED:-}" ]; then
-    _easy_tmp="$(mktemp)" || exit 1
-    cat > "$_easy_tmp"
-    AYODANCE_EASY_BOOTSTRAPPED=1 exec bash "$_easy_tmp" </dev/tty
+# `curl ... | bash` feeds this script on stdin, so interactive prompts
+# would consume the script itself (and redirecting fd 0 mid-parse makes
+# curl die with "Failure writing output"). Detect that form and point at
+# the process-substitution form, where stdin stays the terminal:
+#   bash <(curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh)
+if [ ! -t 0 ] && [ -p /dev/stdin ] && { true </dev/tty; } 2>/dev/null; then
+    echo "error: piped execution (curl | bash) breaks this installer's prompts." >&2
+    echo "Please re-run with:" >&2
+    echo "  bash <(curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux-in-Rust/master/scripts/install-easy.sh)" >&2
+    exit 1
 fi
 
 say()  { printf '\n==> %s\n' "$*"; }
