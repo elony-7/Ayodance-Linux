@@ -185,9 +185,9 @@ No checkout handy? Download the release tarball and run its uninstaller
 
 ```bash
 mkdir -p /tmp/ayodance-rust-uninstall
-curl -fsSL https://github.com/elony-7/Ayodance-Linux/releases/download/v0.3.8/ayodance-linux-0.3.8.tar.gz -o /tmp/ayodance-rust.tar.gz
+curl -fsSL https://github.com/elony-7/Ayodance-Linux/releases/download/v0.3.9/ayodance-linux-0.3.9.tar.gz -o /tmp/ayodance-rust.tar.gz
 tar -xzf /tmp/ayodance-rust.tar.gz -C /tmp/ayodance-rust-uninstall
-/tmp/ayodance-rust-uninstall/ayodance-linux-0.3.8/scripts/uninstall.sh ~/.local/share/Steam/compatibilitytools.d/Proton-Ayodance --prefix ~/Faugus/Ayodance
+/tmp/ayodance-rust-uninstall/ayodance-linux-0.3.9/scripts/uninstall.sh ~/.local/share/Steam/compatibilitytools.d/Proton-Ayodance --prefix ~/Faugus/Ayodance
 ```
 
 (Adjust the tarball version to the latest release. The uninstaller also
@@ -241,7 +241,7 @@ dist/       release tarballs (git-ignored)
 
 ## License
 
-MIT — see `LICENSE`. This is an independent compatibility project; Audition
+LGPL-2.1-or-later — see `LICENSE`. This is an independent compatibility project; Audition
 and AyoDance are trademarks of their respective owners. No game assets are
 distributed here.
 
