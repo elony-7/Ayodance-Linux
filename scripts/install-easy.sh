@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # AyoDance Linux (Rust) — one-command setup.
 #
 #   curl -fsSL https://raw.githubusercontent.com/elony-7/Ayodance-Linux/master/scripts/install-easy.sh -o /tmp/ayodance-install-easy.sh && bash /tmp/ayodance-install-easy.sh

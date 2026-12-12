@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Build a release tarball: dist/ayodance-linux-<version>.tar.gz
 #   Usage: scripts/package-release.sh <version>    e.g. 0.1.0
 set -eu

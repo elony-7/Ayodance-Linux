@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Developer runner: build (unless SKIP_BUILD=1), install the dwmapi.dll
 # shim into the Proton runner (game dir untouched), kill the prefix
 # wineserver, launch patcher.exe via umu-run.

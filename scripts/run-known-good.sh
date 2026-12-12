@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Known-good configuration that reaches the lobby (verified 2026-12-11,
 # see README "Known-working configuration"). Click Start on the patcher,
 # then log in interactively.

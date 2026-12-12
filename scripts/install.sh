@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Prepare a Proton runner for AyoDance: ntdll fix + dwmapi.dll shim.
 # Nothing inside the game folder is ever touched.
 #   Usage: scripts/install.sh <path-to-proton-dir> [path-to-built-dwmapi.dll] [--dll64 <64-bit-stub>] [--prefix <wine-prefix> ...]

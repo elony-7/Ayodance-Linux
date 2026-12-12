@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Prepare a Proton runner for AyoDance in one place:
 #
 #   1. ntdll.so Themida fix (the original 5-byte NOP patch, signature

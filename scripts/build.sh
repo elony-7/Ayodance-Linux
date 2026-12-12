@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Build the dwmapi.dll shim (32-bit, CRT-free) + 64-bit forwarder stub.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Undo the runner preparation, and optionally restore a game folder that
 # still carries the old TaskKeyHookWD.dll proxy from a previous release.
 #
