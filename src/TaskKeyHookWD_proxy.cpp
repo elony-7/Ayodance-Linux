@@ -103,6 +103,7 @@ static void LogGameFrames(const char *tag);
 static void LogAuditionStack(const char *tag);
 static void InstallCrtExitHook(void);
 static void InstallPostQuitIat(void);
+static void InstallDinputHooks(void);
 static void WriteGameDataDump(void);
 static void LogExportName(const char *tag, DWORD addr);
 static void Install5940Stub(void);
@@ -730,6 +731,8 @@ static void WINAPI HookPostQuitExport(int code)
 
 typedef BOOL (WINAPI *pfnDestroyWindow)(HWND);
 static pfnDestroyWindow g_realDestroyWindow;
+static DWORD g_destroy_guard_tid, g_destroy_guard_hwnd;
+static unsigned g_destroy_guard_depth;
 
 static BOOL WINAPI HookDestroyWindow(HWND hwnd)
 {
@@ -744,16 +747,43 @@ static BOOL WINAPI HookDestroyWindow(HWND hwnd)
     p = PutHex(p, (DWORD)(ULONG_PTR)hwnd);
     p = Put(p, ") caller=");
     p = PutHex(p, caller);
+    p = Put(p, " tid=");
+    p = PutHex(p, GetCurrentThreadId());
     if (!from_wined3d && g_realDestroyWindow) {
         /* Game's own window: destroy for real so the login->lobby device
          * recreation sees a fresh window and CreateDevice succeeds.  Only
          * wined3d's swapchain fake-window destroys stay swallowed (those
          * triggered the dead-command-stream teardown class). */
         BOOL r;
+        DWORD tid = GetCurrentThreadId();
+        DWORD hv = (DWORD)(ULONG_PTR)hwnd;
+        DWORD prev_tid, prev_hwnd;
+        unsigned prev_depth;
+
+        /* Re-entrancy guard: a real destroy can re-enter this hook
+         * for the same hwnd (e.g. from a WM_DESTROY wndproc).
+         * Swallow the nested call instead of recursing. */
+        if (g_destroy_guard_depth && g_destroy_guard_tid == tid &&
+            g_destroy_guard_hwnd == hv) {
+            p = Put(p, " NESTED-SWALLOWED\n");
+            *p = 0;
+            LogRaw(line);
+            return TRUE;
+        }
+        prev_tid = g_destroy_guard_tid;
+        prev_hwnd = g_destroy_guard_hwnd;
+        prev_depth = g_destroy_guard_depth;
+        g_destroy_guard_tid = tid;
+        g_destroy_guard_hwnd = hv;
+        g_destroy_guard_depth++;
         p = Put(p, " FORWARDED\n");
         *p = 0;
         LogRaw(line);
+        LogBytes("destroy-caller", caller - 0x40, 0xC0);
         r = g_realDestroyWindow(hwnd);
+        g_destroy_guard_tid = prev_tid;
+        g_destroy_guard_hwnd = prev_hwnd;
+        g_destroy_guard_depth = prev_depth;
         {
             char line2[128];
             char *q = line2;
@@ -833,16 +863,109 @@ static void LogMsgEvent(const char *what, DWORD id, DWORD hwnd, DWORD wparam)
     LogRaw(line);
 }
 
+static BOOL InClientImage(DWORD addr);
+static BOOL WaitLogWorthy(DWORD caller);
+
+/* Novelty gate for message-wait ENTER/EXIT logging: returns the
+ * per-caller log count when this call should be logged (first 3
+ * per caller, then re-armed every 30s), 0 when suppressed. The
+ * normal pump caller burns its budget early; a park in a
+ * different code path shows up as a fresh caller. */
+static DWORD g_msgwait_table[32][3];
+static unsigned g_msgwait_next;
+
+static unsigned MsgWaitGate(DWORD caller)
+{
+    DWORD now;
+    unsigned i;
+
+    if (!InClientImage(caller) && !WaitLogWorthy(caller)) return 0;
+    now = LogNowMs();
+    for (i = 0; i < 32; i++) {
+        if (g_msgwait_table[i][0] == caller) {
+            if (g_msgwait_table[i][1] < 3 ||
+                now - g_msgwait_table[i][2] > 30000) {
+                g_msgwait_table[i][1]++;
+                g_msgwait_table[i][2] = now;
+                return g_msgwait_table[i][1];
+            }
+            return 0;
+        }
+    }
+    i = g_msgwait_next++ % 32;
+    g_msgwait_table[i][0] = caller;
+    g_msgwait_table[i][1] = 1;
+    g_msgwait_table[i][2] = now;
+    return 1;
+}
+
+static void LogWaitEnter(const char *what, DWORD caller, const char *extra,
+                         unsigned count)
+{
+    char line[256];
+    char *p = line;
+
+    p = Put(p, "AYODANCE_SHIM  ");
+    p = Put(p, what);
+    p = Put(p, " ENTER caller=");
+    p = PutHex(p, caller);
+    p = Put(p, " tid=");
+    p = PutHex(p, GetCurrentThreadId());
+    p = Put(p, " ");
+    p = Put(p, extra);
+    *p++ = '\n';
+    *p = 0;
+    LogRaw(line);
+    if (count == 1)
+        LogBytes("wait-caller", caller - 0x40, 0xC0);
+}
+
 static int WINAPI HookGetMessageA(LPMSG m, HWND h, UINT f1, UINT f2)
 {
-    int r = g_realGMA(m, h, f1, f2);
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    unsigned logged = MsgWaitGate(caller);
+    int r;
+
+    if (logged) LogWaitEnter("GetMessageA", caller, "", logged);
+    r = g_realGMA(m, h, f1, f2);
+    if (logged) {
+        char line[160];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  GetMessageA EXIT r=");
+        p = PutHex(p, (DWORD)r);
+        if (r > 0 && m && !IsBadReadPtr(m, 8)) {
+            p = Put(p, " msg=");
+            p = PutHex(p, (DWORD)m->message);
+        }
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
     if (r <= 0) LogMsgEvent("GetMessageA-quit", 0x12, 0, (DWORD)r);
     return r;
 }
 
 static int WINAPI HookGetMessageW(LPMSG m, HWND h, UINT f1, UINT f2)
 {
-    int r = g_realGMW(m, h, f1, f2);
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    unsigned logged = MsgWaitGate(caller);
+    int r;
+
+    if (logged) LogWaitEnter("GetMessageW", caller, "", logged);
+    r = g_realGMW(m, h, f1, f2);
+    if (logged) {
+        char line[160];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  GetMessageW EXIT r=");
+        p = PutHex(p, (DWORD)r);
+        if (r > 0 && m && !IsBadReadPtr(m, 8)) {
+            p = Put(p, " msg=");
+            p = PutHex(p, (DWORD)m->message);
+        }
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
     if (r <= 0) LogMsgEvent("GetMessageW-quit", 0x12, 0, (DWORD)r);
     return r;
 }
@@ -868,16 +991,16 @@ static void InstallMsgHooks(HMODULE u)
     void *t;
 
     t = (void *)GetProcAddress(u, "GetMessageA");
-    g_realGMA = (pfnGetMessage)MakeTrampoline(t);
+    g_realGMA = (pfnGetMessage)MakeTrampolineVar(t);
     if (g_realGMA) PatchExport(u, "GetMessageA", (void *)HookGetMessageA);
     t = (void *)GetProcAddress(u, "GetMessageW");
-    g_realGMW = (pfnGetMessage)MakeTrampoline(t);
+    g_realGMW = (pfnGetMessage)MakeTrampolineVar(t);
     if (g_realGMW) PatchExport(u, "GetMessageW", (void *)HookGetMessageW);
     t = (void *)GetProcAddress(u, "PeekMessageA");
-    g_realPMA = (pfnPeekMessage)MakeTrampoline(t);
+    g_realPMA = (pfnPeekMessage)MakeTrampolineVar(t);
     if (g_realPMA) PatchExport(u, "PeekMessageA", (void *)HookPeekMessageA);
     t = (void *)GetProcAddress(u, "PeekMessageW");
-    g_realPMW = (pfnPeekMessage)MakeTrampoline(t);
+    g_realPMW = (pfnPeekMessage)MakeTrampolineVar(t);
     if (g_realPMW) PatchExport(u, "PeekMessageW", (void *)HookPeekMessageW);
 }
 
@@ -930,13 +1053,14 @@ static void InstallQuitHooks(void)
     {
         void *dw = (void *)GetProcAddress(u, "DestroyWindow");
         g_realDestroyWindow = (pfnDestroyWindow)MakeTrampolineVar(dw);
-        if (!g_realDestroyWindow && dw) {
-            /* Wine builtin DestroyWindow has no hotpatch prologue
-             * to steal, so no trampoline; PatchExport only
-             * redirects the export entry (code bytes untouched),
-             * so the pre-patch export address IS the real function. */
-            g_realDestroyWindow = (pfnDestroyWindow)dw;
-            LogRaw("AYODANCE_SHIM  destroy trampoline failed; direct real addr\n");
+        if (!g_realDestroyWindow) {
+            /* No trampoline: leave g_realDestroyWindow NULL. NEVER
+             * fall back to the raw target address -- PatchExport
+             * inline-hooks those bytes with a jmp to our hook, so
+             * calling the target directly recurses into
+             * HookDestroyWindow forever. */
+            (void)dw;
+            LogRaw("AYODANCE_SHIM  destroy trampoline failed; NONE (non-wined3d destroys will swallow)\n");
         }
     }
     PatchExport(u, "DestroyWindow", (void *)HookDestroyWindow);
@@ -1152,13 +1276,13 @@ static void InstallXignTraceHooks(void)
     LogBytes("prologue-LoadLibraryA", (DWORD)(ULONG_PTR)GetProcAddress(k, "LoadLibraryA"), 16);
     LogBytes("prologue-GetProcAddress", (DWORD)(ULONG_PTR)GetProcAddress(k, "GetProcAddress"), 16);
     t = (void *)GetProcAddress(k, "LoadLibraryA");
-    g_realLoadA = (pfnLoadLibraryA)MakeTrampoline(t);
+    g_realLoadA = (pfnLoadLibraryA)MakeTrampolineVar(t);
     if (g_realLoadA) PatchExport(k, "LoadLibraryA", (void *)HookLoadLibraryA);
     t = (void *)GetProcAddress(k, "LoadLibraryW");
-    g_realLoadW = (pfnLoadLibraryW)MakeTrampoline(t);
+    g_realLoadW = (pfnLoadLibraryW)MakeTrampolineVar(t);
     if (g_realLoadW) PatchExport(k, "LoadLibraryW", (void *)HookLoadLibraryW);
     t = (void *)GetProcAddress(k, "GetProcAddress");
-    g_realGPA = (pfnGetProcAddress)MakeTrampoline(t);
+    g_realGPA = (pfnGetProcAddress)MakeTrampolineVar(t);
     if (g_realGPA) PatchExport(k, "GetProcAddress", (void *)HookGetProcAddress);
     LogRaw("AYODANCE_SHIM  xigncode trace hooks installed\n");
 }
@@ -1579,6 +1703,37 @@ static void *MakeTrampolineVar(void *target)
     int stolen = 0, i;
 
     if (!target || IsBadReadPtr(code, 8)) return NULL;
+    /* Wine builtin spec stubs are a single indirect/relative jmp:
+     * FF 25 <abs32> (jmp *IAT slot; the operand is absolute, so
+     * the bytes copy verbatim to any address) or E9 <rel32>
+     * (recompute the displacement for the trampoline address).
+     * The generic length decoder below cannot handle either. */
+    if (code[0] == 0xFF && code[1] == 0x25) {
+        int k;
+        tr = (unsigned char *)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE,
+                                           PAGE_EXECUTE_READWRITE);
+        if (!tr) return NULL;
+        for (k = 0; k < 6; k++) tr[k] = code[k];
+        VirtualProtect(tr, 32, PAGE_EXECUTE_READ, &old);
+        FlushInstructionCache(GetCurrentProcess(), tr, 32);
+        return tr;
+    }
+    if (code[0] == 0xE9) {
+        DWORD dest = (DWORD)(ULONG_PTR)target + 5 +
+                     (DWORD)*(int *)(code + 1);
+        tr = (unsigned char *)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE,
+                                           PAGE_EXECUTE_READWRITE);
+        if (!tr) return NULL;
+        rel = dest - ((DWORD)(ULONG_PTR)tr + 5);
+        tr[0] = 0xE9;
+        tr[1] = (unsigned char)rel;
+        tr[2] = (unsigned char)(rel >> 8);
+        tr[3] = (unsigned char)(rel >> 16);
+        tr[4] = (unsigned char)(rel >> 24);
+        VirtualProtect(tr, 32, PAGE_EXECUTE_READ, &old);
+        FlushInstructionCache(GetCurrentProcess(), tr, 32);
+        return tr;
+    }
     while (stolen < 5) {
         int n = InsnLen(code + stolen);
         if (!n) return NULL;
@@ -3914,6 +4069,7 @@ static DWORD WINAPI FakeXignPoll(LPVOID lp)
         PatchCc2f10Callsite(exe);
         Install5940Stub();
         InstallExitIatHooks();
+        InstallDinputHooks();
         if (i > 5) VerifyXignPatches(exe);
         if (!IsBadReadPtr(code, 9) &&
             code[0] == 0x55 && code[1] == 0x8B && code[2] == 0xEC &&
@@ -4114,6 +4270,397 @@ static void WINAPI HookRtlExitUserProcess(UINT code)
     FlushLog();
     if (g_realIatRtlExit) g_realIatRtlExit(code);
     for (;;) Sleep(1000);
+}
+
+/* ------------------------------------------------- wait + thread-exit hooks --
+ * Diagnose the post-DestroyWindow park: log INFINITE waits entered
+ * from the game image or dinput8 (the suspected thread join), and
+ * replace FreeLibraryAndExitThread with a plain ExitThread. The
+ * real unload path takes the loader lock and runs module detach
+ * on the exiting thread; observed deadlock shape: dinput thread
+ * inside FreeLibraryAndExitThread while the game thread waits
+ * forever to join it. Skipping the unload leaks one module ref
+ * per cycle (rare) but always lets the join complete. */
+typedef DWORD (WINAPI *pfnWaitForSingleObjectDbg)(HANDLE, DWORD);
+typedef DWORD (WINAPI *pfnWaitForMultipleObjectsDbg)(DWORD, const HANDLE *, BOOL, DWORD);
+typedef DWORD (WINAPI *pfnWaitForMultipleObjectsExDbg)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
+static pfnWaitForSingleObjectDbg g_realWaitSingleDbg;
+static pfnWaitForMultipleObjectsDbg g_realWaitMultiDbg;
+static pfnWaitForMultipleObjectsExDbg g_realWaitMultiExDbg;
+static unsigned g_wait_log_count;
+
+static BOOL WaitLogWorthy(DWORD caller)
+{
+    static HMODULE din8;
+    static BOOL tried;
+    HMODULE mod = NULL;
+
+    if (InClientImage(caller)) return TRUE;
+    if (!tried) {
+        tried = TRUE;
+        din8 = GetModuleHandleA("dinput8.dll");
+    }
+    if (!din8) return FALSE;
+    return GetModuleHandleExA(4 | 0x00000002, (LPCSTR)(ULONG_PTR)caller, &mod) &&
+           mod == din8;
+}
+
+static BOOL WaitLogGate(DWORD caller, DWORD timeout)
+{
+    if (timeout != INFINITE) return FALSE;
+    if (!WaitLogWorthy(caller)) return FALSE;
+    if (g_wait_log_count >= 200) return FALSE;
+    g_wait_log_count++;
+    return TRUE;
+}
+
+static DWORD WINAPI HookWaitForSingleObjectDbg(HANDLE h, DWORD timeout)
+{
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    BOOL logged = WaitLogGate(caller, timeout);
+    DWORD r;
+
+    if (logged) {
+        char line[192];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  WaitForSingleObject INFINITE h=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)h);
+        p = Put(p, " caller=");
+        p = PutHex(p, caller);
+        p = Put(p, " tid=");
+        p = PutHex(p, GetCurrentThreadId());
+        p = Put(p, " ENTER\n");
+        *p = 0;
+        LogRaw(line);
+    }
+    r = g_realWaitSingleDbg ? g_realWaitSingleDbg(h, timeout) : 0xFFFFFFFFu;
+    if (logged) {
+        char line[128];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  WaitForSingleObject EXIT r=");
+        p = PutHex(p, r);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    return r;
+}
+
+static DWORD WINAPI HookWaitForMultipleObjectsDbg(DWORD count, const HANDLE *handles,
+                                                  BOOL alertable, DWORD timeout)
+{
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    BOOL logged = WaitLogGate(caller, timeout);
+    DWORD r;
+
+    if (logged) {
+        char line[224];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  WaitForMultipleObjects INFINITE n=");
+        p = PutHex(p, count);
+        p = Put(p, " h0=");
+        if (handles && !IsBadReadPtr(handles, 4))
+            p = PutHex(p, (DWORD)(ULONG_PTR)handles[0]);
+        p = Put(p, " caller=");
+        p = PutHex(p, caller);
+        p = Put(p, " tid=");
+        p = PutHex(p, GetCurrentThreadId());
+        p = Put(p, " ENTER\n");
+        *p = 0;
+        LogRaw(line);
+    }
+    r = g_realWaitMultiDbg ? g_realWaitMultiDbg(count, handles, alertable, timeout)
+                        : 0xFFFFFFFFu;
+    if (logged) {
+        char line[128];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  WaitForMultipleObjects EXIT r=");
+        p = PutHex(p, r);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    return r;
+}
+
+static DWORD WINAPI HookWaitForMultipleObjectsExDbg(DWORD count, const HANDLE *handles,
+                                                    BOOL alertable, DWORD timeout,
+                                                    BOOL alertable2)
+{
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    BOOL logged = WaitLogGate(caller, timeout);
+    DWORD r;
+
+    if (logged) {
+        char line[224];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  WaitForMultipleObjectsEx INFINITE n=");
+        p = PutHex(p, count);
+        p = Put(p, " caller=");
+        p = PutHex(p, caller);
+        p = Put(p, " tid=");
+        p = PutHex(p, GetCurrentThreadId());
+        p = Put(p, " ENTER\n");
+        *p = 0;
+        LogRaw(line);
+    }
+    r = g_realWaitMultiExDbg
+            ? g_realWaitMultiExDbg(count, handles, alertable, timeout, alertable2)
+            : 0xFFFFFFFFu;
+    if (logged) {
+        char line[128];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  WaitForMultipleObjectsEx EXIT r=");
+        p = PutHex(p, r);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    return r;
+}
+
+static void WINAPI HookFreeLibraryAndExitThread(HMODULE m, UINT code)
+{
+    char line[192];
+    char *p = line;
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+
+    p = Put(p, "AYODANCE_SHIM  FreeLibraryAndExitThread(mod=");
+    p = PutHex(p, (DWORD)(ULONG_PTR)m);
+    p = Put(p, " code=");
+    p = PutHex(p, code);
+    p = Put(p, ") from ");
+    p = PutHex(p, caller);
+    p = Put(p, " tid=");
+    p = PutHex(p, GetCurrentThreadId());
+    p = Put(p, " REPLACED with ExitThread\n");
+    *p = 0;
+    LogRaw(line);
+    LogPtrModule("freelibexit-mod", (DWORD)(ULONG_PTR)m);
+    LogBytes("freelibexit-site", caller - 0x40, 0x90);
+    FlushLog();
+    DumpNetRing("freelibexit");
+    FlushLog();
+    ExitThread(code);
+    for (;;) Sleep(1000);
+}
+
+typedef HANDLE (WINAPI *pfnCreateThreadDbg)(const void *, SIZE_T, const void *,
+                                            void *, DWORD, DWORD *);
+typedef DWORD (WINAPI *pfnMsgWaitExDbg)(DWORD, const HANDLE *, DWORD, DWORD, DWORD);
+typedef DWORD (WINAPI *pfnMsgWaitDbg)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
+static pfnCreateThreadDbg g_realCreateThreadDbg;
+static pfnMsgWaitExDbg g_realMsgWaitExDbg;
+static pfnMsgWaitDbg g_realMsgWaitDbg;
+static HANDLE WINAPI HookCreateThreadDbg(const void *attr, SIZE_T stack_size,
+                                         const void *start, void *param,
+                                         DWORD flags, DWORD *tid_out);
+static DWORD WINAPI HookMsgWaitExDbg(DWORD count, const HANDLE *handles,
+                                     DWORD wake_mask, DWORD timeout, DWORD options);
+static DWORD WINAPI HookMsgWaitDbg(DWORD count, const HANDLE *handles, BOOL wait_all,
+                                   DWORD wake_mask, DWORD timeout);
+static void InstallDinputHooks(void);
+
+static void InstallWaitAndExitThreadHooks(void)
+{
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    void *t;
+
+    if (!k) return;
+    t = MakeTrampolineVar((void *)GetProcAddress(k, "WaitForSingleObject"));
+    if (t) {
+        g_realWaitSingleDbg = (pfnWaitForSingleObjectDbg)t;
+        PatchExport(k, "WaitForSingleObject", (void *)HookWaitForSingleObjectDbg);
+    }
+    t = MakeTrampolineVar((void *)GetProcAddress(k, "WaitForMultipleObjects"));
+    if (t) {
+        g_realWaitMultiDbg = (pfnWaitForMultipleObjectsDbg)t;
+        PatchExport(k, "WaitForMultipleObjects", (void *)HookWaitForMultipleObjectsDbg);
+    }
+    t = MakeTrampolineVar((void *)GetProcAddress(k, "WaitForMultipleObjectsEx"));
+    if (t) {
+        g_realWaitMultiExDbg = (pfnWaitForMultipleObjectsExDbg)t;
+        PatchExport(k, "WaitForMultipleObjectsEx", (void *)HookWaitForMultipleObjectsExDbg);
+    }
+    t = MakeTrampolineVar((void *)GetProcAddress(k, "FreeLibraryAndExitThread"));
+    if (t)
+        PatchExport(k, "FreeLibraryAndExitThread", (void *)HookFreeLibraryAndExitThread);
+    t = MakeTrampolineVar((void *)GetProcAddress(k, "CreateThread"));
+    if (t) {
+        g_realCreateThreadDbg = (pfnCreateThreadDbg)t;
+        PatchExport(k, "CreateThread", (void *)HookCreateThreadDbg);
+    }
+    {
+        HMODULE u = GetModuleHandleA("user32.dll");
+
+        if (u) {
+            t = MakeTrampolineVar((void *)GetProcAddress(u, "MsgWaitForMultipleObjectsEx"));
+            if (t) {
+                g_realMsgWaitExDbg = (pfnMsgWaitExDbg)t;
+                PatchExport(u, "MsgWaitForMultipleObjectsEx", (void *)HookMsgWaitExDbg);
+            }
+            t = MakeTrampolineVar((void *)GetProcAddress(u, "MsgWaitForMultipleObjects"));
+            if (t) {
+                g_realMsgWaitDbg = (pfnMsgWaitDbg)t;
+                PatchExport(u, "MsgWaitForMultipleObjects", (void *)HookMsgWaitDbg);
+            }
+        }
+    }
+    InstallDinputHooks();
+}
+
+/* pfnMsgWait*Dbg typedefs/statics are declared above
+ * InstallWaitAndExitThreadHooks (single definitions). */
+
+static DWORD WINAPI HookMsgWaitExDbg(DWORD count, const HANDLE *handles,
+                                     DWORD wake_mask, DWORD timeout, DWORD options)
+{
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    unsigned logged = MsgWaitGate(caller);
+    DWORD r;
+
+    if (logged) {
+        char extra[96];
+        char *q = extra;
+        q = Put(q, "n=");
+        q = PutHex(q, count);
+        q = Put(q, " wake=");
+        q = PutHex(q, wake_mask);
+        q = Put(q, " timeout=");
+        q = PutHex(q, timeout);
+        q = Put(q, " opts=");
+        q = PutHex(q, options);
+        *q = 0;
+        LogWaitEnter("MsgWaitForMultipleObjectsEx", caller, extra, logged);
+    }
+    r = g_realMsgWaitExDbg
+            ? g_realMsgWaitExDbg(count, handles, wake_mask, timeout, options)
+            : 0xFFFFFFFFu;
+    if (logged) {
+        char line[128];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  MsgWaitForMultipleObjectsEx EXIT r=");
+        p = PutHex(p, r);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    return r;
+}
+
+static DWORD WINAPI HookMsgWaitDbg(DWORD count, const HANDLE *handles, BOOL wait_all,
+                                   DWORD wake_mask, DWORD timeout)
+{
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    unsigned logged = MsgWaitGate(caller);
+    DWORD r;
+
+    if (logged) {
+        char extra[96];
+        char *q = extra;
+        q = Put(q, "n=");
+        q = PutHex(q, count);
+        q = Put(q, " timeout=");
+        q = PutHex(q, timeout);
+        *q = 0;
+        LogWaitEnter("MsgWaitForMultipleObjects", caller, extra, logged);
+    }
+    r = g_realMsgWaitDbg
+            ? g_realMsgWaitDbg(count, handles, wait_all, wake_mask, timeout)
+            : 0xFFFFFFFFu;
+    if (logged) {
+        char line[128];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  MsgWaitForMultipleObjects EXIT r=");
+        p = PutHex(p, r);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    return r;
+}
+
+/* pfnCreateThreadDbg typedef/static declared above
+ * InstallWaitAndExitThreadHooks (single definitions). */
+static unsigned g_create_thread_log_count;
+
+static HANDLE WINAPI HookCreateThreadDbg(const void *attr, SIZE_T stack_size,
+                                         const void *start, void *param,
+                                         DWORD flags, DWORD *tid_out)
+{
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    HANDLE r = g_realCreateThreadDbg
+                   ? g_realCreateThreadDbg(attr, stack_size, start, param, flags, tid_out)
+                   : NULL;
+
+    if ((InClientImage(caller) || WaitLogWorthy(caller)) &&
+        g_create_thread_log_count < 200) {
+        char line[224];
+        char *p = line;
+        g_create_thread_log_count++;
+        p = Put(p, "AYODANCE_SHIM  CreateThread start=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)start);
+        p = Put(p, " caller=");
+        p = PutHex(p, caller);
+        p = Put(p, " tid=");
+        p = PutHex(p, GetCurrentThreadId());
+        p = Put(p, " -> h=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)r);
+        if (tid_out && !IsBadReadPtr(tid_out, 4)) {
+            p = Put(p, " newtid=");
+            p = PutHex(p, *tid_out);
+        }
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+        LogPtrModule("ct-start", (DWORD)(ULONG_PTR)start);
+    }
+    return r;
+}
+
+typedef long (WINAPI *pfnDI8CreateDbg)(HINSTANCE, DWORD, const void *, void **, void *);
+static pfnDI8CreateDbg g_realDI8CreateDbg;
+
+static long WINAPI HookDI8CreateDbg(HINSTANCE inst, DWORD ver, const void *riid,
+                                    void **out, void *unk)
+{
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    long r = g_realDI8CreateDbg ? g_realDI8CreateDbg(inst, ver, riid, out, unk)
+                                : (long)0x8007000Eu;
+    char line[224];
+    char *p = line;
+
+    p = Put(p, "AYODANCE_SHIM  DirectInput8Create caller=");
+    p = PutHex(p, caller);
+    p = Put(p, " tid=");
+    p = PutHex(p, GetCurrentThreadId());
+    p = Put(p, " hr=");
+    p = PutHex(p, (DWORD)r);
+    if (out && !IsBadReadPtr(out, 4)) {
+        p = Put(p, " ifc=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)*out);
+    }
+    *p++ = '\n';
+    *p = 0;
+    LogRaw(line);
+    return r;
+}
+
+static void InstallDinputHooks(void)
+{
+    static BOOL done;
+    HMODULE d;
+    void *t;
+
+    if (done) return;
+    d = GetModuleHandleA("dinput8.dll");
+    if (!d) return;
+    done = TRUE;
+    t = MakeTrampolineVar((void *)GetProcAddress(d, "DirectInput8Create"));
+    if (t) {
+        g_realDI8CreateDbg = (pfnDI8CreateDbg)t;
+        PatchExport(d, "DirectInput8Create", (void *)HookDI8CreateDbg);
+    }
 }
 
 static BOOL CStrEqI(const char *s, const char *target)
@@ -5669,6 +6216,7 @@ game_process:
         PatchExport(GetModuleHandleA("user32.dll"), "MessageBoxW", (void *)HookMessageBoxW);
         PatchExport(GetModuleHandleA("kernel32.dll"), "ExitProcess", (void *)HookExitProcess);
         InstallExitIatHooks();
+        InstallWaitAndExitThreadHooks();
         InstallDeviceDecrefHook();
         InstallLightStubs();
         InstallBufferGuard();
