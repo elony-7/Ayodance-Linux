@@ -45,8 +45,9 @@ No game binaries, memory dumps, or logs are part of this repository.
   imported by `Audition.exe` and loads at import time like the old
   proxy did. Verified in-game: stub calls, `LightEnable` CURRENT,
   packets + ops repairs flowing.)
-- ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; long
-  in-lobby sessions are still being verified
+- ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; two
+  heartbeat rounds survived in a ~27-minute soak session, longer
+  sessions are still being verified
 
 ## Known-working configuration (lobby reached, 2026-12-11)
 
@@ -184,9 +185,9 @@ No checkout handy? Download the release tarball and run its uninstaller
 
 ```bash
 mkdir -p /tmp/ayodance-rust-uninstall
-curl -fsSL https://github.com/elony-7/Ayodance-Linux/releases/download/v0.3.6/ayodance-linux-0.3.6.tar.gz -o /tmp/ayodance-rust.tar.gz
+curl -fsSL https://github.com/elony-7/Ayodance-Linux/releases/download/v0.3.7/ayodance-linux-0.3.7.tar.gz -o /tmp/ayodance-rust.tar.gz
 tar -xzf /tmp/ayodance-rust.tar.gz -C /tmp/ayodance-rust-uninstall
-/tmp/ayodance-rust-uninstall/ayodance-linux-0.3.6/scripts/uninstall.sh ~/.local/share/Steam/compatibilitytools.d/Proton-Ayodance --prefix ~/Faugus/Ayodance
+/tmp/ayodance-rust-uninstall/ayodance-linux-0.3.7/scripts/uninstall.sh ~/.local/share/Steam/compatibilitytools.d/Proton-Ayodance --prefix ~/Faugus/Ayodance
 ```
 
 (Adjust the tarball version to the latest release. The uninstaller also

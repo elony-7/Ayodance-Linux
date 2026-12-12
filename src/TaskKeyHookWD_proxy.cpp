@@ -8,6 +8,8 @@
  */
 static HANDLE g_log;
 
+static DWORD g_log_t0;
+
 __attribute__((optimize("no-tree-loop-distribute-patterns")))
 static void LogRaw(const char *s)
 {
@@ -27,11 +29,10 @@ static void LogRaw(const char *s)
         used += len;
     }
     {
-        static DWORD t0;
         char ts[16];
-        if (!t0) t0 = GetTickCount();
+        if (!g_log_t0) g_log_t0 = GetTickCount();
         {
-            DWORD v = GetTickCount() - t0, i;
+            DWORD v = GetTickCount() - g_log_t0, i;
             char d[10];
             ts[0] = 't';
             ts[1] = '=';
@@ -42,6 +43,22 @@ static void LogRaw(const char *s)
         }
     }
     WriteFile(g_log, s, len, &written, NULL);
+}
+
+/* Milliseconds since the first log line (same clock as the t= prefix). */
+static DWORD LogNowMs(void)
+{
+    if (!g_log_t0) g_log_t0 = GetTickCount();
+    return GetTickCount() - g_log_t0;
+}
+
+/* Push everything written so far to disk. WriteFile on Wine is
+ * normally unbuffered, but FlushFileBuffers makes the guarantee
+ * explicit where the process may die immediately after (heartbeat
+ * handling, exit hooks). */
+static void FlushLog(void)
+{
+    if (g_log && g_log != INVALID_HANDLE_VALUE) FlushFileBuffers(g_log);
 }
 
 #define OutputDebugStringA LogRaw
@@ -93,6 +110,81 @@ static void InstallConnectShim(void);
 static void InstallFakeXign(void);
 
 static unsigned g_net_logged;
+
+/* Rolling buffer of the most recent NETLOG packet lines. Every
+ * packet is mirrored here (in addition to the main log) so the
+ * packets just before a heartbeat/exit are guaranteed recoverable:
+ * DumpNetRing() snapshots the ring to net-ring.log on heartbeat-stub
+ * calls and on exit hooks, independent of the main log's budget. */
+#define NET_RING_SLOTS 512
+#define NET_RING_LINE 256
+static char g_net_ring[NET_RING_SLOTS][NET_RING_LINE];
+static unsigned short g_net_ring_len[NET_RING_SLOTS];
+static DWORD g_net_ring_tick[NET_RING_SLOTS];
+static unsigned g_net_ring_head, g_net_ring_total;
+
+static void NetRingPush(const char *line)
+{
+    unsigned slot = g_net_ring_head % NET_RING_SLOTS;
+    unsigned n = 0, i;
+
+    while (line[n] && n < NET_RING_LINE - 1) n++;
+    for (i = 0; i < n; i++) g_net_ring[slot][i] = line[i];
+    g_net_ring[slot][n] = '\n';
+    g_net_ring_len[slot] = (unsigned short)(n + 1);
+    g_net_ring_tick[slot] = LogNowMs();
+    g_net_ring_head++;
+    g_net_ring_total++;
+}
+
+static void DumpNetRing(const char *reason)
+{
+    HANDLE f;
+    DWORD written;
+    unsigned shown, start, k;
+
+    if (!g_net_ring_total) return;
+    /* FILE_APPEND_DATA + OPEN_ALWAYS: each dump appends a new
+     * snapshot instead of overwriting the previous one. */
+    f = CreateFileA("Z:\\tmp\\opencode\\ayodance-shim\\net-ring.log",
+                    0x0004 /* FILE_APPEND_DATA */,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (!f || f == INVALID_HANDLE_VALUE) return;
+    {
+        char hdr[256];
+        char *p = hdr;
+        p = Put(p, "AYODANCE_NETRING dump reason=");
+        p = Put(p, reason);
+        p = Put(p, " total=");
+        p = PutHex(p, g_net_ring_total);
+        p = Put(p, " now=");
+        p = PutHex(p, LogNowMs());
+        *p++ = '\n';
+        *p = 0;
+        WriteFile(f, hdr, (DWORD)(p - hdr), &written, NULL);
+    }
+    shown = g_net_ring_total < NET_RING_SLOTS ? g_net_ring_total : NET_RING_SLOTS;
+    start = g_net_ring_head - shown;
+    for (k = 0; k < shown; k++) {
+        unsigned slot = (start + k) % NET_RING_SLOTS;
+        DWORD v = g_net_ring_tick[slot];
+        char ts[16];
+        char d[10];
+        unsigned i;
+        ts[0] = 't';
+        ts[1] = '=';
+        for (i = 0; i < 7; i++) { d[i] = (char)('0' + (v % 10)); v /= 10; }
+        for (i = 0; i < 7; i++) ts[2 + i] = d[6 - i];
+        ts[9] = ' ';
+        WriteFile(f, ts, 10, &written, NULL);
+        WriteFile(f, g_net_ring[slot], g_net_ring_len[slot], &written, NULL);
+    }
+    FlushFileBuffers(f);
+    CloseHandle(f);
+    LogRaw("AYODANCE_SHIM  net ring dumped to net-ring.log\n");
+}
+
 typedef struct { ULONG len; char *buf; } WSABUFREC;
 typedef int (WINAPI *pfnWsaSend)(UINT_PTR, WSABUFREC *, DWORD, DWORD *, DWORD, void *, void *);
 typedef int (WINAPI *pfnWsaRecv)(UINT_PTR, WSABUFREC *, DWORD, DWORD *, DWORD *, void *, void *);
@@ -107,7 +199,6 @@ static void LogNetBufArray(const char *what, UINT_PTR s, WSABUFREC *bufs, DWORD 
     DWORD i;
     int shown = 0;
 
-    if (g_net_logged >= 200) return;
     g_net_logged++;
     p = Put(p, "AYODANCE_SHIM  ");
     p = Put(p, what);
@@ -134,6 +225,7 @@ static void LogNetBufArray(const char *what, UINT_PTR s, WSABUFREC *bufs, DWORD 
     *p++ = '\n';
     *p = 0;
     LogRaw(line);
+    NetRingPush(line);
 }
 
 static int WINAPI HookWsaSend(UINT_PTR s, WSABUFREC *bufs, DWORD count, DWORD *sent,
@@ -673,6 +765,12 @@ static BOOL WINAPI HookDestroyWindow(HWND hwnd)
         }
         return r;
     }
+    if (!from_wined3d) {
+        p = Put(p, " SWALLOWED-NO-REAL\n");
+        *p = 0;
+        LogRaw(line);
+        return TRUE;
+    }
     p = Put(p, " SWALLOWED (wined3d fake window)\n");
     *p = 0;
     LogRaw(line);
@@ -829,8 +927,18 @@ static void InstallQuitHooks(void)
 
     if (!u) return;
     PatchExport(u, "PostQuitMessage", (void *)HookPostQuitExport);
-    g_realDestroyWindow = (pfnDestroyWindow)MakeTrampolineVar(
-        (void *)GetProcAddress(u, "DestroyWindow"));
+    {
+        void *dw = (void *)GetProcAddress(u, "DestroyWindow");
+        g_realDestroyWindow = (pfnDestroyWindow)MakeTrampolineVar(dw);
+        if (!g_realDestroyWindow && dw) {
+            /* Wine builtin DestroyWindow has no hotpatch prologue
+             * to steal, so no trampoline; PatchExport only
+             * redirects the export entry (code bytes untouched),
+             * so the pre-patch export address IS the real function. */
+            g_realDestroyWindow = (pfnDestroyWindow)dw;
+            LogRaw("AYODANCE_SHIM  destroy trampoline failed; direct real addr\n");
+        }
+    }
     PatchExport(u, "DestroyWindow", (void *)HookDestroyWindow);
     InstallMsgHooks(u);
 }
@@ -1501,7 +1609,6 @@ static void LogNetBytes(const char *what, UINT_PTR s, const char *buf, int len)
     char *p = line;
     int i, show;
 
-    if (g_net_logged >= 200) return;
     g_net_logged++;
     p = Put(p, "AYODANCE_SHIM  ");
     p = Put(p, what);
@@ -1522,6 +1629,7 @@ static void LogNetBytes(const char *what, UINT_PTR s, const char *buf, int len)
     *p++ = '\n';
     *p = 0;
     LogRaw(line);
+    NetRingPush(line);
 }
 
 static int WINAPI HookSend(UINT_PTR s, char *buf, int len, int flags)
@@ -3469,6 +3577,36 @@ static int WINAPI StubRet0(void)
     return 1;
 }
 
+static void InstallExitIatHooks(void);
+static unsigned g_hb_calls;
+
+/* Fault-free readability check (VirtualQuery instead of
+ * IsBadReadPtr): probing a bad pointer such as the small-int
+ * service id that arrives as `b` on heartbeat calls faults in
+ * kernel32, where our VEH would intercept the probe and corrupt
+ * registers. VirtualQuery never faults. Also rejects anything
+ * below 0x10000 outright (service ids, lengths, flags). */
+static BOOL PtrOk(const void *ptr, unsigned len, BOOL write)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD addr = (DWORD)(ULONG_PTR)ptr;
+    DWORD base_prot;
+
+    if (addr < 0x10000) return FALSE;
+    if (!VirtualQuery(ptr, &mbi, sizeof(mbi))) return FALSE;
+    if (mbi.State != MEM_COMMIT) return FALSE;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return FALSE;
+    if (write) {
+        base_prot = mbi.Protect & 0xFF;
+        if (base_prot != PAGE_READWRITE && base_prot != PAGE_WRITECOPY &&
+            base_prot != PAGE_EXECUTE_READWRITE &&
+            base_prot != PAGE_EXECUTE_WRITECOPY)
+            return FALSE;
+    }
+    return addr + len > addr &&
+           addr + len <= (DWORD)(ULONG_PTR)mbi.BaseAddress + (DWORD)mbi.RegionSize;
+}
+
 static int WINAPI FakeXignStub(int a, void *b)
 {
     if (g_fake_xign_calls < 200) {
@@ -3489,8 +3627,47 @@ static int WINAPI FakeXignStub(int a, void *b)
     }
     {
         DWORD av = (DWORD)a;
-        if (av >= 0x03C4EC00 && av < 0x03C4ED00 && !IsBadReadPtr((void *)(ULONG_PTR)av, 4))
-            *(void **)(ULONG_PTR)av = (void *)(ULONG_PTR)StubRet0;
+        /* Heartbeat-style call: first arg is the address of a slot
+         * in the fake-globals struct (login calls never look like
+         * this). Capture request state, flush immediately, and
+         * snapshot the NETLOG ring so the triggering packet
+         * survives whatever the caller does next. Keep the slot
+         * pointing at this logging stub for the first 20 such
+         * calls so the cadence stays visible; only then swap in
+         * the silent StubRet0. */
+        if (av >= 0x03C4EC00 && av < 0x03C4ED00) {
+            unsigned hb_no = ++g_hb_calls;
+            if (hb_no <= 20) {
+                DWORD ret = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+                char line[224];
+                char *p = line;
+                p = Put(p, "AYODANCE_SHIM  hb call=");
+                p = PutHex(p, hb_no);
+                p = Put(p, " ret=");
+                p = PutHex(p, ret);
+                p = Put(p, " a0=");
+                p = PutHex(p, av);
+                p = Put(p, " a1=");
+                p = PutHex(p, (DWORD)(ULONG_PTR)b);
+                p = Put(p, " slot=");
+                if (PtrOk((void *)(ULONG_PTR)av, 4, FALSE))
+                    p = PutHex(p, *(DWORD *)(ULONG_PTR)av);
+                else
+                    p = Put(p, "unreadable");
+                *p++ = '\n';
+                *p = 0;
+                LogRaw(line);
+                LogBytes("hb-globals", av - 0x40, 0xC0);
+                LogBytes("hb-caller", ret - 0x60, 0xC0);
+                LogBytes("hb-stack", (DWORD)(ULONG_PTR)&a - 0x20, 0x80);
+                InstallExitIatHooks();
+                FlushLog();
+                DumpNetRing("hb-stub");
+                FlushLog();
+            }
+            if (hb_no > 20 && PtrOk((void *)(ULONG_PTR)av, 4, TRUE))
+                *(void **)(ULONG_PTR)av = (void *)(ULONG_PTR)StubRet0;
+        }
     }
     {
         static unsigned char fake_session[0x200];
@@ -3501,13 +3678,13 @@ static int WINAPI FakeXignStub(int a, void *b)
             for (i = 0; i < sizeof(fake_session) / sizeof(void *); i++)
                 ((void **)fake_session)[i] = (void *)(ULONG_PTR)FakeXignStub;
         }
-        if (b && !IsBadReadPtr(b, 4)) {
+        if (b && PtrOk(b, 4, FALSE)) {
             void *inner = *(void **)b;
             DWORD iv = (DWORD)(ULONG_PTR)inner;
             if (inner && iv >= 0x03C4EC00 && iv < 0x03C4ED00 &&
-                !IsBadReadPtr(inner, 4))
+                PtrOk(inner, 4, TRUE))
                 *(void **)inner = (void *)(ULONG_PTR)StubRet0;
-            else
+            else if (PtrOk(b, 4, TRUE))
                 *(void **)b = fake_session;
         }
     }
@@ -3736,6 +3913,7 @@ static DWORD WINAPI FakeXignPoll(LPVOID lp)
         PatchCc2f10Entry(exe);
         PatchCc2f10Callsite(exe);
         Install5940Stub();
+        InstallExitIatHooks();
         if (i > 5) VerifyXignPatches(exe);
         if (!IsBadReadPtr(code, 9) &&
             code[0] == 0x55 && code[1] == 0x8B && code[2] == 0xEC &&
@@ -3871,12 +4049,253 @@ static void WINAPI HookExitProcess(UINT code)
         if (t) LogBytes("iat-d4b1e0-target", t, 32);
     }
 
+    FlushLog();
+    DumpNetRing("exitprocess");
+    FlushLog();
     if (!real_exit)
         real_exit = (void (WINAPI *)(UINT))(ULONG_PTR)GetProcAddress(
                         GetModuleHandleA("ntdll.dll"), "RtlExitUserProcess");
     if (real_exit) real_exit(code);
     TerminateProcess(GetCurrentProcess(), code);
     for (;;) Sleep(1000);
+}
+
+/* ------------------------------------------------------------ IAT exit hooks --
+ * The export-table patch above only catches GetProcAddress callers;
+ * Audition (and its CRT) call ExitProcess/TerminateProcess/
+ * RtlExitUserProcess through IAT slots, so patch those slots in the
+ * importing modules (Audition.exe, kernel32, msvcrt when loaded). */
+typedef BOOL (WINAPI *pfnTerminateProcess)(HANDLE, UINT);
+typedef void (WINAPI *pfnRtlExitUserProcess)(UINT);
+static pfnTerminateProcess g_realIatTerm;
+static pfnRtlExitUserProcess g_realIatRtlExit;
+
+static BOOL WINAPI HookTerminateProcess(HANDLE h, UINT code)
+{
+    char line[160];
+    char *p = line;
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+
+    p = Put(p, "AYODANCE_SHIM  TerminateProcess(h=");
+    p = PutHex(p, (DWORD)(ULONG_PTR)h);
+    p = Put(p, " code=");
+    p = PutHex(p, code);
+    p = Put(p, ") from ");
+    p = PutHex(p, caller);
+    p = Put(p, " (IAT hook)\n");
+    *p = 0;
+    LogRaw(line);
+    LogBytes("term-site", caller - 0x40, 0x90);
+    LogAuditionStack("term-stack");
+    FlushLog();
+    DumpNetRing("terminateprocess");
+    FlushLog();
+    if (g_realIatTerm) return g_realIatTerm(h, code);
+    return TerminateProcess(h, code);
+}
+
+static void WINAPI HookRtlExitUserProcess(UINT code)
+{
+    char line[128];
+    char *p = line;
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+
+    p = Put(p, "AYODANCE_SHIM  RtlExitUserProcess(");
+    p = PutHex(p, code);
+    p = Put(p, ") from ");
+    p = PutHex(p, caller);
+    p = Put(p, " (IAT hook)\n");
+    *p = 0;
+    LogRaw(line);
+    LogBytes("rtlexit-site", caller - 0x40, 0x90);
+    LogAuditionStack("rtlexit-stack");
+    FlushLog();
+    DumpNetRing("rtlexituserprocess");
+    FlushLog();
+    if (g_realIatRtlExit) g_realIatRtlExit(code);
+    for (;;) Sleep(1000);
+}
+
+static BOOL CStrEqI(const char *s, const char *target)
+{
+    unsigned i;
+
+    for (i = 0; i < 520; i++) {
+        char a = s[i];
+        char b = target[i];
+        char al = (a >= 'A' && a <= 'Z') ? (char)(a + 32) : a;
+        if (al != b) return FALSE;
+        if (!a) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL IatDiagAllowed(DWORD base)
+{
+    static DWORD table[8][2];
+    static unsigned next;
+    unsigned i;
+
+    for (i = 0; i < 8; i++) {
+        if (table[i][0] == base) {
+            table[i][1]++;
+            return table[i][1] <= 2;
+        }
+    }
+    i = next++ % 8;
+    table[i][0] = base;
+    table[i][1] = 1;
+    return TRUE;
+}
+
+static unsigned IatPatchModule(DWORD base, const char *label)
+{
+    BOOL diag = IatDiagAllowed(base);
+    LONG e_lfanew;
+    DWORD nt, opt, dd, imp_rva, desc, patched = 0, dn = 0, iter;
+
+    if (base < 0x10000 || IsBadReadPtr((void *)(ULONG_PTR)base, 0x40)) {
+        if (diag) LogRaw("AYODANCE_SHIM  IAT scan: base unreadable\n");
+        return 0;
+    }
+    if (*(WORD *)(ULONG_PTR)base != 0x5A4D) return 0;
+    e_lfanew = *(LONG *)(ULONG_PTR)(base + 0x3C);
+    if (e_lfanew <= 0 || e_lfanew > 0x1000) return 0;
+    nt = base + (DWORD)e_lfanew;
+    if (*(DWORD *)(ULONG_PTR)nt != 0x00004550u) return 0;
+    opt = nt + 24;
+    if (*(WORD *)(ULONG_PTR)opt == 0x10B) dd = opt + 96;
+    else if (*(WORD *)(ULONG_PTR)opt == 0x20B) dd = opt + 112;
+    else return 0;
+    imp_rva = *(DWORD *)(ULONG_PTR)(dd + 8);
+    if (diag) {
+        char line[224];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  IAT scan ");
+        p = Put(p, label);
+        p = Put(p, " base=");
+        p = PutHex(p, base);
+        p = Put(p, " magic=");
+        p = PutHex(p, *(WORD *)(ULONG_PTR)opt);
+        p = Put(p, " imp_rva=");
+        p = PutHex(p, imp_rva);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    if (!imp_rva) return 0;
+    desc = base + imp_rva;
+    for (iter = 0; iter < 256; iter++) {
+        DWORD oft = *(DWORD *)(ULONG_PTR)desc;
+        DWORD ft = *(DWORD *)(ULONG_PTR)(desc + 12);
+        DWORD name_rva = *(DWORD *)(ULONG_PTR)(desc + 16);
+        const char *dllname;
+        BOOL is_k32, is_ntdll;
+        DWORD int_base, iat_base, j;
+
+        desc += 20;
+        if (!oft && !ft && !name_rva) break;
+        if (!name_rva || !ft) continue;
+        dllname = (const char *)(ULONG_PTR)(base + name_rva);
+        if (IsBadReadPtr(dllname, 8)) continue;
+        if (diag && dn < 5) {
+            char line[128];
+            char *p = line;
+            unsigned k;
+            dn++;
+            p = Put(p, "AYODANCE_SHIM  IAT desc dll=");
+            for (k = 0; k < 48 && dllname[k]; k++) *p++ = dllname[k];
+            *p++ = '\n';
+            *p = 0;
+            LogRaw(line);
+        }
+        is_k32 = CStrEqI(dllname, "kernel32.dll");
+        is_ntdll = CStrEqI(dllname, "ntdll.dll");
+        if (!is_k32 && !is_ntdll) continue;
+        int_base = base + (oft ? oft : ft);
+        iat_base = base + ft;
+        for (j = 0; j <= 4096; j++) {
+            DWORD orig = *(DWORD *)(ULONG_PTR)(int_base + j * 4);
+            DWORD slot, was, old, hook;
+            const char *fname;
+            unsigned kind;
+
+            if (!orig) break;
+            slot = iat_base + j * 4;
+            if (orig & 0x80000000u) continue;
+            fname = (const char *)(ULONG_PTR)(base + orig + 2);
+            if (IsBadReadPtr(fname, 8)) continue;
+            if (is_k32 && CStrEqI(fname, "ExitProcess")) {
+                hook = (DWORD)(ULONG_PTR)HookExitProcess;
+                kind = 0;
+            } else if (is_k32 && CStrEqI(fname, "TerminateProcess")) {
+                hook = (DWORD)(ULONG_PTR)HookTerminateProcess;
+                kind = 1;
+            } else if (is_ntdll && CStrEqI(fname, "RtlExitUserProcess")) {
+                hook = (DWORD)(ULONG_PTR)HookRtlExitUserProcess;
+                kind = 2;
+            } else {
+                continue;
+            }
+            was = *(DWORD *)(ULONG_PTR)slot;
+            if (was == hook) continue;
+            if (!VirtualProtect((void *)(ULONG_PTR)slot, 4, PAGE_READWRITE, &old))
+                continue;
+            *(DWORD *)(ULONG_PTR)slot = hook;
+            VirtualProtect((void *)(ULONG_PTR)slot, 4, old, &old);
+            if (kind == 1 && !g_realIatTerm)
+                g_realIatTerm = (pfnTerminateProcess)(ULONG_PTR)was;
+            if (kind == 2 && !g_realIatRtlExit)
+                g_realIatRtlExit = (pfnRtlExitUserProcess)(ULONG_PTR)was;
+            {
+                char line[224];
+                char *p = line;
+                p = Put(p, "AYODANCE_SHIM  IAT patched ");
+                p = Put(p, is_k32 ? "kernel32" : "ntdll");
+                p = Put(p, "!");
+                if (kind == 0) p = Put(p, "ExitProcess");
+                else if (kind == 1) p = Put(p, "TerminateProcess");
+                else p = Put(p, "RtlExitUserProcess");
+                p = Put(p, " in ");
+                p = Put(p, label);
+                p = Put(p, " slot=");
+                p = PutHex(p, slot);
+                p = Put(p, " was=");
+                p = PutHex(p, was);
+                *p++ = '\n';
+                *p = 0;
+                LogRaw(line);
+            }
+            patched++;
+        }
+    }
+    if (diag) {
+        char line[160];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  IAT scan ");
+        p = Put(p, label);
+        p = Put(p, " patched=");
+        p = PutHex(p, patched);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    return patched;
+}
+
+/* Patch exit-function IAT slots in the main exe, kernel32, and
+ * msvcrt (when loaded). Idempotent; safe to re-call from poll
+ * loops and the heartbeat path in case Themida's unpack rewrites
+ * the IAT after our first pass. */
+static void InstallExitIatHooks(void)
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    HMODULE msvcrt = GetModuleHandleA("msvcrt.dll");
+
+    if (exe) IatPatchModule((DWORD)(ULONG_PTR)exe, "Audition.exe");
+    if (k32) IatPatchModule((DWORD)(ULONG_PTR)k32, "kernel32.dll");
+    if (msvcrt) IatPatchModule((DWORD)(ULONG_PTR)msvcrt, "msvcrt.dll");
 }
 
 /*
@@ -4544,19 +4963,83 @@ static void LogAccessViolation(PEXCEPTION_RECORD rec, PCONTEXT ctx)
     LogFrames(frames, n);
 }
 
+/* True when the faulting instruction lives in kernel32/ntdll.
+ * Faults there are usually deliberate SEH probes (IsBadReadPtr
+ * and friends, ours or the game's): a VEH runs before SEH, so
+ * repairing registers and continuing corrupts the probe result.
+ * Those faults must fall through to the SEH handler untouched. */
+static BOOL InKernel32OrNtdll(DWORD eip)
+{
+    static HMODULE k32, ntdll;
+    HMODULE mod = NULL;
+
+    if (!k32) {
+        k32 = GetModuleHandleA("kernel32.dll");
+        ntdll = GetModuleHandleA("ntdll.dll");
+    }
+    if (!eip) return FALSE;
+    if (!GetModuleHandleExA(4 | 0x00000002 /*FROM_ADDRESS|UNCHANGED_REFCOUNT*/,
+                            (LPCSTR)(ULONG_PTR)eip, &mod) || !mod)
+        return FALSE;
+    return (k32 && mod == k32) || (ntdll && mod == ntdll);
+}
+
+static BOOL AddrInAnyModule(DWORD addr)
+{
+    HMODULE mod = NULL;
+
+    if (!addr) return FALSE;
+    return GetModuleHandleExA(4 | 0x00000002,
+                              (LPCSTR)(ULONG_PTR)addr, &mod) && mod != NULL;
+}
+
+static BOOL SysAvFullLog(void)
+{
+    static unsigned logged;
+
+    if (logged < 3) {
+        logged++;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Per-faulting-EIP cap on the expensive avsite/stackcode dumps
+ * (the wined3d read faults alone produced thousands). */
+static BOOL AvDumpAllowed(DWORD eip)
+{
+    static DWORD table[32][2];
+    static unsigned next;
+    unsigned i;
+
+    for (i = 0; i < 32; i++) {
+        if (table[i][0] == eip) {
+            table[i][1]++;
+            return table[i][1] <= 8;
+        }
+    }
+    i = next++ % 32;
+    table[i][0] = eip;
+    table[i][1] = 1;
+    return TRUE;
+}
+
 /* Make the page holding 'addr' writable.  Never loops: VirtualProtect fails on
  * uncommitted memory, so a genuinely bogus pointer still goes unhandled. */
 static BOOL MakePageWritable(ULONG_PTR addr)
 {
     LPVOID page = (LPVOID)(addr & ~(ULONG_PTR)0xFFF);
     DWORD old;
+    static unsigned freed_logged;
 
     if (VirtualProtect(page, 0x1000, PAGE_EXECUTE_READWRITE, &old)) {
-        OutputDebugStringA("AYODANCE_SHIM  freed rx page -> rwx\n");
+        if (freed_logged++ < 8)
+            OutputDebugStringA("AYODANCE_SHIM  freed rx page -> rwx\n");
         return TRUE;
     }
     if (VirtualProtect(page, 0x1000, PAGE_READWRITE, &old)) {
-        OutputDebugStringA("AYODANCE_SHIM  freed rx page -> rw\n");
+        if (freed_logged++ < 8)
+            OutputDebugStringA("AYODANCE_SHIM  freed rx page -> rw\n");
         return TRUE;
     }
     return FALSE;
@@ -4611,6 +5094,7 @@ static BOOL TryRepairNullBase(PCONTEXT ctx, PEXCEPTION_RECORD rec)
 
     if (rec->ExceptionInformation[0] != 0) return FALSE; /* reads only */
     if (fault >= 0x1000) return FALSE;
+    if (InKernel32OrNtdll(ctx->Eip)) return FALSE;
     regs[0] = &ctx->Ebx; regs[1] = &ctx->Esi; regs[2] = &ctx->Edi;
     regs[3] = &ctx->Eax; regs[4] = &ctx->Ecx; regs[5] = &ctx->Edx;
     {
@@ -4812,16 +5296,21 @@ static LONG CALLBACK ShimHandlerInner(PEXCEPTION_POINTERS ExceptionInfo)
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         if (rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
 
-        LogAccessViolation(rec, ctx);
-        if (ctx->Eip >= 0x00400000 && ctx->Eip < 0x04400000)
-            LogBytes("avsite", ctx->Eip - 0x40, 0x120);
-        else if (ctx->Eip >= 0x00100000 && ctx->Eip < 0x80000000) {
-            /* Execution landed in stack/heap data (e.g. the t=72s freeze:
-             * eip=044BF898 write=B41A00B7, no code dump captured then).
-             * Dump the bytes being executed and the stack qwords at Esp
-             * so the jump source can be identified offline. */
-            LogBytes("stackcode", ctx->Eip - 0x20, 0xA0);
-            LogHex("crashstack", ctx->Esp);
+        BOOL sys_mod = InKernel32OrNtdll(ctx->Eip);
+
+        if (!sys_mod || SysAvFullLog())
+            LogAccessViolation(rec, ctx);
+        if (!sys_mod && AvDumpAllowed(ctx->Eip)) {
+            if (ctx->Eip >= 0x00400000 && ctx->Eip < 0x04400000)
+                LogBytes("avsite", ctx->Eip - 0x40, 0x120);
+            else if (ctx->Eip >= 0x00100000 && ctx->Eip < 0x80000000) {
+                /* Execution landed in stack/heap data (e.g. the t=72s freeze:
+                 * eip=044BF898 write=B41A00B7, no code dump captured then).
+                 * Dump the bytes being executed and the stack qwords at Esp
+                 * so the jump source can be identified offline. */
+                LogBytes("stackcode", ctx->Eip - 0x20, 0xA0);
+                LogHex("crashstack", ctx->Esp);
+            }
         }
         if (ctx->Eip < 0x10000) {
             DWORD ebp = ctx->Ebp;
@@ -4875,6 +5364,17 @@ static LONG CALLBACK ShimHandlerInner(PEXCEPTION_POINTERS ExceptionInfo)
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
+        /* kernel32/ntdll faults: hand off to the SEH chain
+         * untouched (probe faults must be answered by the
+         * prober's own __except, not by our repairs). */
+        if (sys_mod)
+            return EXCEPTION_CONTINUE_SEARCH;
+        /* Faulting EIP in no module (stack/heap garbage): do not
+         * free-write the target page and continue executing data --
+         * that path parked the main thread forever in
+         * NtWaitForMultipleObjects. Let SEH take it instead. */
+        if (!AddrInAnyModule(ctx->Eip))
+            return EXCEPTION_CONTINUE_SEARCH;
         if (TryRepairDrawArray(ctx))
             return EXCEPTION_CONTINUE_EXECUTION;
         if (TryRepairDxvkXadd(ctx))
@@ -5168,6 +5668,7 @@ game_process:
         PatchExport(GetModuleHandleA("user32.dll"), "MessageBoxA", (void *)MsgBoxAThunk);
         PatchExport(GetModuleHandleA("user32.dll"), "MessageBoxW", (void *)HookMessageBoxW);
         PatchExport(GetModuleHandleA("kernel32.dll"), "ExitProcess", (void *)HookExitProcess);
+        InstallExitIatHooks();
         InstallDeviceDecrefHook();
         InstallLightStubs();
         InstallBufferGuard();
