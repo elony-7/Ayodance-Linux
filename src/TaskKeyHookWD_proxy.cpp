@@ -104,6 +104,10 @@ static void LogGameFrames(const char *tag);
 static void LogAuditionStack(const char *tag);
 static void InstallCrtExitHook(void);
 static void InstallPostQuitIat(void);
+static void DiMainthreadFocusCheck(void);
+static void DiMainthreadCycle(const char *reason);
+static DWORD g_di_game_hwnd;
+static DWORD g_di_pump_tid;
 static void InstallDinputHooks(void);
 static void WriteGameDataDump(void);
 static void LogExportName(const char *tag, DWORD addr);
@@ -968,6 +972,24 @@ static int WINAPI HookGetMessageW(LPMSG m, HWND h, UINT f1, UINT f2)
         LogRaw(line);
     }
     if (r <= 0) LogMsgEvent("GetMessageW-quit", 0x12, 0, (DWORD)r);
+    if (r > 0 && m && !IsBadReadPtr(m, 8) && g_di_game_hwnd &&
+        (DWORD)(ULONG_PTR)m->hwnd == g_di_game_hwnd &&
+        (m->message == 0x1C || m->message == 0x06 || m->message == 0x07)) {
+        char line[192];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI activation msg=");
+        p = PutHex(p, (DWORD)m->message);
+        p = Put(p, " wparam=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)m->wParam);
+        p = Put(p, " lparam=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)m->lParam);
+        p = Put(p, " tid=");
+        p = PutHex(p, GetCurrentThreadId());
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    DiMainthreadFocusCheck();
     return r;
 }
 
@@ -984,6 +1006,24 @@ static BOOL WINAPI HookPeekMessageW(LPMSG m, HWND h, UINT f1, UINT f2, UINT flag
     BOOL r = g_realPMW(m, h, f1, f2, flags);
     if (r && m && (m->message == 0x12 || m->message == 0x10 || m->message == 0x2))
         LogMsgEvent("PeekMessageW", m->message, (DWORD)(ULONG_PTR)m->hwnd, (DWORD)m->wParam);
+    else if (r && m && g_di_game_hwnd &&
+             (DWORD)(ULONG_PTR)m->hwnd == g_di_game_hwnd &&
+             (m->message == 0x1C || m->message == 0x06 || m->message == 0x07)) {
+        char line[192];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI activation(peek) msg=");
+        p = PutHex(p, (DWORD)m->message);
+        p = Put(p, " wparam=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)m->wParam);
+        p = Put(p, " lparam=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)m->lParam);
+        p = Put(p, " tid=");
+        p = PutHex(p, GetCurrentThreadId());
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    DiMainthreadFocusCheck();
     return r;
 }
 
@@ -4517,7 +4557,19 @@ static DWORD WINAPI HookMsgWaitExDbg(DWORD count, const HANDLE *handles,
                                      DWORD wake_mask, DWORD timeout, DWORD options)
 {
     DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
-    unsigned logged = MsgWaitGate(caller);
+    unsigned logged;
+
+    if (!g_di_pump_tid && InClientImage(caller)) {
+        char line[160];
+        char *p = line;
+        g_di_pump_tid = GetCurrentThreadId();
+        p = Put(p, "AYODANCE_SHIM  DI pump tid=");
+        p = PutHex(p, g_di_pump_tid);
+        p = Put(p, " learned at MsgWaitForMultipleObjectsEx\n");
+        *p = 0;
+        LogRaw(line);
+    }
+    logged = MsgWaitGate(caller);
     DWORD r;
 
     if (logged) {
@@ -4546,6 +4598,7 @@ static DWORD WINAPI HookMsgWaitExDbg(DWORD count, const HANDLE *handles,
         *p = 0;
         LogRaw(line);
     }
+    DiMainthreadFocusCheck();
     return r;
 }
 
@@ -4619,6 +4672,727 @@ static HANDLE WINAPI HookCreateThreadDbg(const void *attr, SIZE_T stack_size,
     return r;
 }
 
+/* ------------------------------------------------------- DI8 reacquire --
+ * Focus loss unacquires DirectInput devices (exclusive fullscreen:
+ * one alt-tab away/back permanently kills polled mouse+keyboard
+ * while the dinput thread stays alive in MsgWait). The game never
+ * reacquires. We vtable-hook CreateDevice/Acquire/Unacquire/
+ * Release/SetCooperativeLevel on captured interfaces and run a
+ * watcher that retries Acquire on captured devices until it
+ * succeeds again. Slots (dinput.h, A/W identical):
+ *   IDirectInput8:       CreateDevice=3
+ *   IDirectInputDevice8: Release=2, Acquire=7, Unacquire=8,
+ *                        SetCooperativeLevel=13 */
+static BOOL DiReacquireEnabled(void)
+{
+    return EnvDefaultOn("AYODANCE_DI_REACQUIRE", "AYODANCE_NO_DI_REACQUIRE");
+}
+
+typedef long (WINAPI *pfnDiCreateDevice)(void *, const void *, void **, void *);
+typedef long (WINAPI *pfnDiAcquire)(void *);
+typedef unsigned long (WINAPI *pfnDiReleaseFn)(void *);
+typedef long (WINAPI *pfnDiSetCoop)(void *, HWND, DWORD);
+
+static DWORD g_mgr_vts[4][2];          /* vt, orig_create */
+static DWORD g_dev_vts[8][6];          /* vt, acquire, unacquire, release, setcoop, getstate */
+static unsigned g_dev_vt_next;
+static DWORD g_di_devices[16][4];      /* iface, orig_acquire, orig_getstate, cbData */
+/* g_di_game_hwnd is declared with the top forward declarations. */
+static DWORD g_di_owner_tid;
+/* g_di_pump_tid is declared with the top forward declarations. */
+static DWORD g_di_reacquire_req;       /* 0=none, 1=focus-regain, 2=verified-lost */
+static DWORD g_di_req_tick;
+static DWORD g_di_flags[16][2];        /* iface, SetCooperativeLevel flags */
+static BOOL g_di_devices_acquired[16];
+static unsigned g_dev_next;
+static BOOL g_di_watcher_started;
+static unsigned g_di_log_count;
+
+static DWORD VtableOf(void *iface)
+{
+    if (!iface || IsBadReadPtr(iface, 4)) return 0;
+    return *(DWORD *)(ULONG_PTR)iface;
+}
+
+static DWORD VtablePatch(DWORD vt, unsigned slot, void *hook)
+{
+    DWORD *entry;
+    DWORD orig, old;
+
+    if (vt < 0x10000) return 0;
+    entry = (DWORD *)(ULONG_PTR)(vt + slot * 4);
+    if (IsBadReadPtr(entry, 4)) return 0;
+    orig = *entry;
+    if (orig == (DWORD)(ULONG_PTR)hook) return orig;
+    if (!VirtualProtect(entry, 4, PAGE_READWRITE, &old)) return 0;
+    *entry = (DWORD)(ULONG_PTR)hook;
+    VirtualProtect(entry, 4, old, &old);
+    return orig;
+}
+
+static char *PutGuid(char *p, const void *guid)
+{
+    static const char hd[] = "0123456789ABCDEF";
+    const unsigned char *b = (const unsigned char *)guid;
+    unsigned i;
+
+    p = Put(p, " guid=");
+    if (!guid || IsBadReadPtr(guid, 16)) {
+        p = Put(p, "bad");
+        return p;
+    }
+    for (i = 0; i < 16; i++) {
+        *p++ = hd[(b[i] >> 4) & 0xF];
+        *p++ = hd[b[i] & 0xF];
+    }
+    return p;
+}
+
+static void DiLog(const char *line)
+{
+    if (g_di_log_count++ < 400) LogRaw(line);
+}
+
+static BOOL DevVtLookup(DWORD vt, DWORD out5[5])
+{
+    unsigned i;
+
+    if (!vt) return FALSE;
+    for (i = 0; i < 8; i++) {
+        if (g_dev_vts[i][0] == vt) {
+            out5[0] = g_dev_vts[i][1];
+            out5[1] = g_dev_vts[i][2];
+            out5[2] = g_dev_vts[i][3];
+            out5[3] = g_dev_vts[i][4];
+            out5[4] = g_dev_vts[i][5];
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static long WINAPI HookDiAcquire(void *thisp)
+{
+    DWORD vt = VtableOf(thisp);
+    DWORD rec[5];
+    pfnDiAcquire orig;
+    long r;
+    unsigned i;
+
+    if (!DevVtLookup(vt, rec) || !rec[0]) return (long)0x8007000Eu;
+    orig = (pfnDiAcquire)(ULONG_PTR)rec[0];
+    r = orig(thisp);
+    for (i = 0; i < 16; i++)
+        if (g_di_devices[i][0] == (DWORD)(ULONG_PTR)thisp)
+            g_di_devices_acquired[i] = r >= 0;
+    {
+        char line[192];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI Acquire dev=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)thisp);
+        p = Put(p, " hr=");
+        p = PutHex(p, (DWORD)r);
+        p = Put(p, " caller=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)__builtin_return_address(0));
+        *p++ = '\n';
+        *p = 0;
+        DiLog(line);
+    }
+    return r;
+}
+
+static long WINAPI HookDiUnacquire(void *thisp)
+{
+    DWORD vt = VtableOf(thisp);
+    DWORD rec[5];
+    pfnDiAcquire orig;
+    long r;
+    unsigned i;
+
+    if (!DevVtLookup(vt, rec) || !rec[1]) return (long)0x8007000Eu;
+    orig = (pfnDiAcquire)(ULONG_PTR)rec[1];
+    r = orig(thisp);
+    /* Log only real transitions: the game calls Unacquire per
+     * frame while a device is lost (hundreds of S_FALSE calls). */
+    {
+        BOOL was = FALSE;
+        for (i = 0; i < 16; i++) {
+            if (g_di_devices[i][0] == (DWORD)(ULONG_PTR)thisp) {
+                was = g_di_devices_acquired[i];
+                g_di_devices_acquired[i] = FALSE;
+            }
+        }
+        if (!was) return r;
+    }
+    {
+        char line[192];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI Unacquire dev=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)thisp);
+        p = Put(p, " hr=");
+        p = PutHex(p, (DWORD)r);
+        p = Put(p, " caller=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)__builtin_return_address(0));
+        *p++ = '\n';
+        *p = 0;
+        DiLog(line);
+    }
+    return r;
+}
+
+static unsigned long WINAPI HookDiRelease(void *thisp)
+{
+    DWORD vt = VtableOf(thisp);
+    DWORD rec[5];
+    pfnDiReleaseFn orig;
+    unsigned i;
+
+    /* Clear the capture BEFORE the real Release can free the
+     * object, so the watcher never calls into freed memory. */
+    for (i = 0; i < 16; i++) {
+        if (g_di_devices[i][0] == (DWORD)(ULONG_PTR)thisp) {
+            g_di_devices[i][0] = 0;
+            g_di_devices[i][1] = 0;
+            g_di_devices[i][2] = 0;
+            g_di_devices[i][3] = 0;
+            g_di_devices_acquired[i] = FALSE;
+        }
+    }
+    if (!DevVtLookup(vt, rec) || !rec[2]) return 0;
+    orig = (pfnDiReleaseFn)(ULONG_PTR)rec[2];
+    return orig(thisp);
+}
+
+typedef long (WINAPI *pfnDiGetState)(void *, DWORD, void *);
+
+static long WINAPI HookDiGetState(void *thisp, DWORD cb, void *buf)
+{
+    DWORD vt = VtableOf(thisp);
+    DWORD rec[5];
+    pfnDiGetState orig;
+    long r;
+
+    if (!DevVtLookup(vt, rec) || !rec[4]) return (long)0x8007000Eu;
+    orig = (pfnDiGetState)(ULONG_PTR)rec[4];
+    r = orig(thisp, cb, buf);
+    if (r < 0) {
+        char line[192];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI GetDeviceState dev=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)thisp);
+        p = Put(p, " cb=");
+        p = PutHex(p, cb);
+        p = Put(p, " hr=");
+        p = PutHex(p, (DWORD)r);
+        p = Put(p, " caller=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)__builtin_return_address(0));
+        *p++ = '\n';
+        *p = 0;
+        DiLog(line);
+    }
+    return r;
+}
+
+/* user32 entry points used by the reacquire machinery, resolved
+ * at runtime (this build links kernel32 only). */
+typedef HWND (WINAPI *pfnGetForegroundWindowDbg)(void);
+typedef BOOL (WINAPI *pfnSetForegroundWindowDbg)(HWND);
+typedef BOOL (WINAPI *pfnPostMessageADbg)(HWND, UINT, WPARAM, LPARAM);
+
+static HWND DiGetForegroundWindow(void)
+{
+    static pfnGetForegroundWindowDbg f;
+    if (!f) {
+        HMODULE u = GetModuleHandleA("user32.dll");
+        if (u) f = (pfnGetForegroundWindowDbg)(ULONG_PTR)GetProcAddress(u, "GetForegroundWindow");
+    }
+    return f ? f() : NULL;
+}
+
+static BOOL DiSetForegroundWindow(HWND hwnd)
+{
+    static pfnSetForegroundWindowDbg f;
+    if (!f) {
+        HMODULE u = GetModuleHandleA("user32.dll");
+        if (u) f = (pfnSetForegroundWindowDbg)(ULONG_PTR)GetProcAddress(u, "SetForegroundWindow");
+    }
+    return f ? f(hwnd) : FALSE;
+}
+
+static BOOL DiPostMessageA(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    static pfnPostMessageADbg f;
+    if (!f) {
+        HMODULE u = GetModuleHandleA("user32.dll");
+        if (u) f = (pfnPostMessageADbg)(ULONG_PTR)GetProcAddress(u, "PostMessageA");
+    }
+    return f ? f(hwnd, msg, wp, lp) : FALSE;
+}
+
+/* v4/v5: full reacquire cycle run ON THE GAME MAIN THREAD (from
+ * the GetMessageW/PeekMessageW/MsgWait hooks): Unacquire ->
+ * SetCooperativeLevel(saved hwnd/flags) -> Acquire -> verify via
+ * GetDeviceState with the exact per-device cbData. Background-
+ * thread Acquire returned success in v3 yet input stayed dead;
+ * the backend apparently only (re)registers delivery when the
+ * owning thread drives it. */
+static DWORD DiFlagsFor(DWORD iface)
+{
+    unsigned i;
+
+    for (i = 0; i < 16; i++)
+        if (g_di_flags[i][0] == iface) return g_di_flags[i][1];
+    return 0;
+}
+
+static void DiMainthreadCycle(const char *reason)
+{
+    DWORD gh = g_di_game_hwnd;
+    unsigned i;
+
+    for (i = 0; i < 16; i++) {
+        DWORD iface = g_di_devices[i][0];
+        DWORD orig_acq = g_di_devices[i][1];
+        DWORD orig_gs = g_di_devices[i][2];
+        DWORD cb = g_di_devices[i][3];
+        DWORD vt, rec[5];
+        long hr_u = 0, hr_coop = -1, hr_a, hr_state = 0;
+        DWORD flags;
+
+        if (!iface || !orig_acq) continue;
+        vt = VtableOf((void *)(ULONG_PTR)iface);
+        if (!DevVtLookup(vt, rec)) continue;
+        if (rec[1])
+            hr_u = ((pfnDiAcquire)(ULONG_PTR)rec[1])((void *)(ULONG_PTR)iface);
+        flags = DiFlagsFor(iface);
+        if (flags && rec[3])
+            hr_coop = ((pfnDiSetCoop)(ULONG_PTR)rec[3])(
+                (void *)(ULONG_PTR)iface, (HWND)(ULONG_PTR)gh, flags);
+        hr_a = ((pfnDiAcquire)(ULONG_PTR)orig_acq)((void *)(ULONG_PTR)iface);
+        if (orig_gs) {
+            unsigned char buf[512];
+            unsigned k;
+            volatile unsigned char *vb = buf;
+            for (k = 0; k < sizeof(buf); k++) vb[k] = 0;
+            hr_state = ((pfnDiGetState)(ULONG_PTR)orig_gs)(
+                (void *)(ULONG_PTR)iface, cb ? cb : 256, buf);
+        }
+        if (g_di_devices[i][0] == iface)
+            g_di_devices_acquired[i] = hr_state >= 0;
+        {
+            char line[256];
+            char *p = line;
+            p = Put(p, "AYODANCE_SHIM  DI main-cycle dev=");
+            p = PutHex(p, iface);
+            p = Put(p, " reason=");
+            p = Put(p, reason);
+            p = Put(p, " unacq_hr=");
+            p = PutHex(p, (DWORD)hr_u);
+            p = Put(p, " setcoop_hr=");
+            p = PutHex(p, (DWORD)hr_coop);
+            p = Put(p, " acq_hr=");
+            p = PutHex(p, (DWORD)hr_a);
+            p = Put(p, " state_hr=");
+            p = PutHex(p, (DWORD)hr_state);
+            *p++ = '\n';
+            *p = 0;
+            LogRaw(line);
+        }
+    }
+    FlushLog();
+}
+
+/* Poll foreground state from the game main thread (called from
+ * GetMessageW/PeekMessageW/MsgWaitForMultipleObjectsEx hooks,
+ * throttled to 250ms). The watcher thread sets the
+ * g_di_reacquire_req latch on focus regain / verified loss; any
+ * accepted thread consumes it on its very next hook return. The
+ * direct fg-transition path below remains as a second trigger. */
+static void DiMainthreadFocusCheck(void)
+{
+    static DWORD last_poll;
+    static BOOL was_focused = TRUE;
+    static BOOL init;
+    DWORD tid;
+    BOOL tid_ok;
+    DWORD req;
+
+    if (!g_di_game_hwnd) return;
+    tid = GetCurrentThreadId();
+    tid_ok = (g_di_owner_tid && tid == g_di_owner_tid) ||
+             (g_di_pump_tid && tid == g_di_pump_tid) ||
+             (!g_di_owner_tid && !g_di_pump_tid);
+    if (!tid_ok) return;
+    req = g_di_reacquire_req;
+    if (req) {
+        char line[224];
+        char *p = line;
+        g_di_reacquire_req = 0;
+        if (req == 1) {
+            BOOL r1 = DiPostMessageA((HWND)(ULONG_PTR)g_di_game_hwnd, 0x1C, 1, 0);
+            BOOL r2 = DiPostMessageA((HWND)(ULONG_PTR)g_di_game_hwnd, 0x06, 1, 0);
+            p = Put(p, "AYODANCE_SHIM  DI synthetic activation posted (latch) actapp=");
+            p = PutHex(p, (DWORD)r1);
+            p = Put(p, " activate=");
+            p = PutHex(p, (DWORD)r2);
+            *p++ = '\n';
+            *p = 0;
+            LogRaw(line);
+            FlushLog();
+        }
+        DiMainthreadCycle(req == 1 ? "latch-focus" : "latch-lost");
+        return;
+    }
+    {
+        DWORD now = GetTickCount();
+        BOOL focused;
+
+        if (now - last_poll < 250) return;
+        last_poll = now;
+        focused = (DWORD)(ULONG_PTR)DiGetForegroundWindow() == g_di_game_hwnd;
+        if (!init) {
+            was_focused = focused;
+            init = TRUE;
+            return;
+        }
+        if (focused && !was_focused) {
+            char line[192];
+            char *p = line;
+            BOOL r1, r2;
+            p = Put(p, "AYODANCE_SHIM  DI main focus regained gh=");
+            p = PutHex(p, g_di_game_hwnd);
+            *p++ = '\n';
+            *p = 0;
+            LogRaw(line);
+            r1 = DiPostMessageA((HWND)(ULONG_PTR)g_di_game_hwnd, 0x1C, 1, 0);
+            r2 = DiPostMessageA((HWND)(ULONG_PTR)g_di_game_hwnd, 0x06, 1, 0);
+            p = line;
+            p = Put(p, "AYODANCE_SHIM  DI synthetic activation posted actapp=");
+            p = PutHex(p, (DWORD)r1);
+            p = Put(p, " activate=");
+            p = PutHex(p, (DWORD)r2);
+            p = Put(p, " (WM_ACTIVATEAPP=1 WM_ACTIVATE=WA_ACTIVE)\n");
+            *p = 0;
+            LogRaw(line);
+            FlushLog();
+            DiMainthreadCycle("focus-regain");
+        }
+        was_focused = focused;
+    }
+}
+
+static long WINAPI HookDiSetCoop(void *thisp, HWND hwnd, DWORD flags)
+{
+    DWORD vt = VtableOf(thisp);
+
+    if (hwnd) g_di_game_hwnd = (DWORD)(ULONG_PTR)hwnd;
+    if (!g_di_owner_tid) {
+        char line[160];
+        char *p = line;
+        g_di_owner_tid = GetCurrentThreadId();
+        p = Put(p, "AYODANCE_SHIM  DI owner tid=");
+        p = PutHex(p, g_di_owner_tid);
+        p = Put(p, " captured at SetCooperativeLevel\n");
+        *p = 0;
+        LogRaw(line);
+    }
+    {
+        BOOL set = FALSE;
+        unsigned i;
+        for (i = 0; i < 16; i++) {
+            if (g_di_flags[i][0] == (DWORD)(ULONG_PTR)thisp) {
+                g_di_flags[i][1] = flags;
+                set = TRUE;
+                break;
+            }
+        }
+        if (!set) {
+            for (i = 0; i < 16; i++) {
+                if (!g_di_flags[i][0]) {
+                    g_di_flags[i][0] = (DWORD)(ULONG_PTR)thisp;
+                    g_di_flags[i][1] = flags;
+                    break;
+                }
+            }
+        }
+    }
+    DWORD rec[5];
+    pfnDiSetCoop orig;
+    long r;
+
+    if (!DevVtLookup(vt, rec) || !rec[3]) return (long)0x8007000Eu;
+    orig = (pfnDiSetCoop)(ULONG_PTR)rec[3];
+    r = orig(thisp, hwnd, flags);
+    {
+        char line[224];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI SetCooperativeLevel dev=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)thisp);
+        p = Put(p, " hwnd=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)hwnd);
+        p = Put(p, " flags=");
+        p = PutHex(p, flags);
+        p = Put(p, " hr=");
+        p = PutHex(p, (DWORD)r);
+        *p++ = '\n';
+        *p = 0;
+        DiLog(line);
+    }
+    return r;
+}
+
+static DWORD WINAPI DiWatcherThread(LPVOID lp)
+{
+    /* v5: monitor + latch. Verify real state via GetDeviceState
+     * (slot 9) with the EXACT per-device cbData and watch
+     * GetForegroundWindow vs the SetCooperativeLevel hwnd, but do
+     * NOT Acquire from this thread (v2/v3 proved background-thread
+     * Acquire returns success without restoring backend delivery).
+     * Reacquire is driven on the game main thread instead (see
+     * DiMainthreadFocusCheck in the message hooks); this thread
+     * only sets g_di_reacquire_req and falls back to running the
+     * cycle itself if unconsumed for >2s. */
+    BOOL was_focused = TRUE;
+    BOOL focus_init = FALSE;
+
+    (void)lp;
+    for (;;) {
+        unsigned i;
+        DWORD gh;
+        BOOL focused;
+
+        Sleep(500);
+        if (g_di_reacquire_req &&
+            GetTickCount() - g_di_req_tick > 2000) {
+            DWORD req = g_di_reacquire_req;
+            char line[224];
+            char *p = line;
+            g_di_reacquire_req = 0;
+            p = Put(p, "AYODANCE_SHIM  DI latch fallback cycle req=");
+            p = PutHex(p, req);
+            p = Put(p, " (main thread did not consume in 2s)\n");
+            *p = 0;
+            LogRaw(line);
+            FlushLog();
+            DiMainthreadCycle("watcher-fallback");
+        }
+        gh = g_di_game_hwnd;
+        focused = gh && (DWORD)(ULONG_PTR)DiGetForegroundWindow() == gh;
+        if (!focus_init) {
+            was_focused = focused;
+            focus_init = TRUE;
+        } else if (focused && !was_focused) {
+            char line[128];
+            char *p = line;
+            BOOL sfr;
+            p = Put(p, "AYODANCE_SHIM  DI focus regained gh=");
+            p = PutHex(p, gh);
+            *p++ = '\n';
+            *p = 0;
+            LogRaw(line);
+            FlushLog();
+            sfr = DiSetForegroundWindow((HWND)(ULONG_PTR)gh);
+            if (!g_di_reacquire_req) {
+                g_di_reacquire_req = 1;
+                g_di_req_tick = GetTickCount();
+            }
+            p = line;
+            p = Put(p, "AYODANCE_SHIM  DI watcher SetForegroundWindow r=");
+            p = PutHex(p, (DWORD)sfr);
+            p = Put(p, " latch=1 (focus-regain)\n");
+            *p = 0;
+            LogRaw(line);
+            FlushLog();
+        } else if (!focused && was_focused && gh) {
+            char line[128];
+            char *p = line;
+            p = Put(p, "AYODANCE_SHIM  DI focus lost fg=");
+            p = PutHex(p, (DWORD)(ULONG_PTR)DiGetForegroundWindow());
+            *p++ = '\n';
+            *p = 0;
+            LogRaw(line);
+        }
+        was_focused = focused;
+        for (i = 0; i < 16; i++) {
+            DWORD iface = g_di_devices[i][0];
+            DWORD orig_gs = g_di_devices[i][2];
+            DWORD cb = g_di_devices[i][3];
+            long hr_state;
+
+            if (!iface) continue;
+            if (orig_gs) {
+                unsigned char buf[512];
+                unsigned k;
+                volatile unsigned char *vb = buf;
+                for (k = 0; k < sizeof(buf); k++) vb[k] = 0;
+                hr_state = ((pfnDiGetState)(ULONG_PTR)orig_gs)(
+                    (void *)(ULONG_PTR)iface, cb ? cb : 256, buf);
+            } else {
+                hr_state = 0;
+            }
+            if (g_di_devices[i][0] != iface) continue;
+            if (hr_state >= 0) {
+                if (!g_di_devices_acquired[i]) {
+                    char line[160];
+                    char *p = line;
+                    g_di_devices_acquired[i] = TRUE;
+                    p = Put(p, "AYODANCE_SHIM  DI verified-acquired dev=");
+                    p = PutHex(p, iface);
+                    p = Put(p, " hr=");
+                    p = PutHex(p, (DWORD)hr_state);
+                    *p++ = '\n';
+                    *p = 0;
+                    LogRaw(line);
+                }
+                continue;
+            }
+            /* Verified lost now (monitor-only: latch for the
+             * main-thread hooks to run the cycle). */
+            if (g_di_devices_acquired[i]) {
+                char line[160];
+                char *p = line;
+                g_di_devices_acquired[i] = FALSE;
+                p = Put(p, "AYODANCE_SHIM  DI verified-lost dev=");
+                p = PutHex(p, iface);
+                p = Put(p, " hr=");
+                p = PutHex(p, (DWORD)hr_state);
+                *p++ = '\n';
+                *p = 0;
+                LogRaw(line);
+                if (!g_di_reacquire_req) {
+                    g_di_reacquire_req = 2;
+                    g_di_req_tick = GetTickCount();
+                }
+            }
+        }
+    }
+}
+
+static void StartDiWatcher(void)
+{
+    if (g_di_watcher_started || !DiReacquireEnabled()) return;
+    g_di_watcher_started = TRUE;
+    CreateThread(NULL, 0, DiWatcherThread, NULL, 0, NULL);
+    LogRaw("AYODANCE_SHIM  DI reacquire watcher started\n");
+}
+
+static void HookDeviceVtable(void *dev)
+{
+    DWORD vt = VtableOf(dev);
+    DWORD rec[5];
+    DWORD oa, ou, orl, osc, og;
+    unsigned i;
+
+    if (!vt || DevVtLookup(vt, rec)) return;
+    oa = VtablePatch(vt, 7, (void *)HookDiAcquire);
+    ou = VtablePatch(vt, 8, (void *)HookDiUnacquire);
+    orl = VtablePatch(vt, 2, (void *)HookDiRelease);
+    osc = VtablePatch(vt, 13, (void *)HookDiSetCoop);
+    og = VtablePatch(vt, 9, (void *)HookDiGetState);
+    i = g_dev_vt_next++ % 8;
+    g_dev_vts[i][0] = vt;
+    g_dev_vts[i][1] = oa;
+    g_dev_vts[i][2] = ou;
+    g_dev_vts[i][3] = orl;
+    g_dev_vts[i][4] = osc;
+    g_dev_vts[i][5] = og;
+    {
+        char line[224];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI device vtable hooked vt=");
+        p = PutHex(p, vt);
+        p = Put(p, " acquire=");
+        p = PutHex(p, oa);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+}
+
+static void RegisterDiDevice(void *dev, DWORD cb)
+{
+    DWORD vt = VtableOf(dev);
+    DWORD rec[5];
+    DWORD oa = 0, og = 0;
+    unsigned i;
+
+    if (DevVtLookup(vt, rec)) {
+        oa = rec[0];
+        og = rec[4];
+    }
+    for (i = 0; i < 16; i++) {
+        if (g_di_devices[i][0] == (DWORD)(ULONG_PTR)dev) {
+            g_di_devices[i][1] = oa;
+            g_di_devices[i][2] = og;
+            g_di_devices[i][3] = cb;
+            return;
+        }
+    }
+    for (i = 0; i < 16; i++) {
+        if (!g_di_devices[i][0]) {
+            g_di_devices[i][0] = (DWORD)(ULONG_PTR)dev;
+            g_di_devices[i][1] = oa;
+            g_di_devices[i][2] = og;
+            g_di_devices[i][3] = cb;
+            g_di_devices_acquired[i] = FALSE;
+            StartDiWatcher();
+            return;
+        }
+    }
+    i = g_dev_next++ % 16;
+    g_di_devices[i][0] = (DWORD)(ULONG_PTR)dev;
+    g_di_devices[i][1] = oa;
+    g_di_devices[i][2] = og;
+    g_di_devices[i][3] = cb;
+    g_di_devices_acquired[i] = FALSE;
+    StartDiWatcher();
+}
+
+static long WINAPI HookDiCreateDevice(void *thisp, const void *rguid,
+                                      void **out, void *unk)
+{
+    DWORD vt = VtableOf(thisp);
+    DWORD orig = 0;
+    pfnDiCreateDevice f;
+    long r;
+    unsigned i;
+
+    for (i = 0; i < 4; i++)
+        if (g_mgr_vts[i][0] && g_mgr_vts[i][0] == vt) orig = g_mgr_vts[i][1];
+    if (!orig) return (long)0x8007000Eu;
+    f = (pfnDiCreateDevice)(ULONG_PTR)orig;
+    r = f(thisp, rguid, out, unk);
+    {
+        char line[256];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI CreateDevice mgr=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)thisp);
+        p = Put(p, " hr=");
+        p = PutHex(p, (DWORD)r);
+        p = PutGuid(p, rguid);
+        if (r >= 0 && out && !IsBadReadPtr(out, 4)) {
+            p = Put(p, " dev=");
+            p = PutHex(p, (DWORD)(ULONG_PTR)*out);
+        }
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    if (r >= 0 && out && !IsBadReadPtr(out, 4) && *out) {
+        /* GetDeviceState buffer size is exact-match in Wine:
+         * SysMouse uses DIMOUSESTATE (16B), keyboard 256B. */
+        DWORD cb = 256;
+        if (rguid && !IsBadReadPtr(rguid, 4)) {
+            DWORD g0 = *(const DWORD *)rguid;
+            if (g0 == 0x6F1D2B60u || g0 == 0x6F1D2B80u || g0 == 0x6F1D2B81u)
+                cb = 16;
+        }
+        HookDeviceVtable(*out);
+        RegisterDiDevice(*out, cb);
+    }
+    return r;
+}
+
 typedef long (WINAPI *pfnDI8CreateDbg)(HINSTANCE, DWORD, const void *, void **, void *);
 static pfnDI8CreateDbg g_realDI8CreateDbg;
 
@@ -4637,6 +5411,7 @@ static long WINAPI HookDI8CreateDbg(HINSTANCE inst, DWORD ver, const void *riid,
     p = PutHex(p, GetCurrentThreadId());
     p = Put(p, " hr=");
     p = PutHex(p, (DWORD)r);
+    p = PutGuid(p, riid);
     if (out && !IsBadReadPtr(out, 4)) {
         p = Put(p, " ifc=");
         p = PutHex(p, (DWORD)(ULONG_PTR)*out);
@@ -4644,6 +5419,33 @@ static long WINAPI HookDI8CreateDbg(HINSTANCE inst, DWORD ver, const void *riid,
     *p++ = '\n';
     *p = 0;
     LogRaw(line);
+    if (r >= 0 && out && !IsBadReadPtr(out, 4) && *out && DiReacquireEnabled()) {
+        DWORD mvt = VtableOf(*out);
+        BOOL known = FALSE;
+        unsigned i;
+
+        for (i = 0; i < 4; i++)
+            if (g_mgr_vts[i][0] == mvt && mvt) known = TRUE;
+        if (mvt && !known) {
+            DWORD oc = VtablePatch(mvt, 3, (void *)HookDiCreateDevice);
+            char l2[192];
+            char *q = l2;
+            for (i = 0; i < 4; i++) {
+                if (!g_mgr_vts[i][0]) {
+                    g_mgr_vts[i][0] = mvt;
+                    g_mgr_vts[i][1] = oc;
+                    break;
+                }
+            }
+            q = Put(q, "AYODANCE_SHIM  DI manager vtable hooked vt=");
+            q = PutHex(q, mvt);
+            q = Put(q, " createorig=");
+            q = PutHex(q, oc);
+            *q++ = '\n';
+            *q = 0;
+            LogRaw(l2);
+        }
+    }
     return r;
 }
 
