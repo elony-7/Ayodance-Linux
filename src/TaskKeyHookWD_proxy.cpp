@@ -5143,17 +5143,17 @@ static long WINAPI HookDiSetCoop(void *thisp, HWND hwnd, DWORD flags)
 
 static DWORD WINAPI DiWatcherThread(LPVOID lp)
 {
-    /* v5: monitor + latch. Verify real state via GetDeviceState
-     * (slot 9) with the EXACT per-device cbData and watch
-     * GetForegroundWindow vs the SetCooperativeLevel hwnd, but do
-     * NOT Acquire from this thread (v2/v3 proved background-thread
-     * Acquire returns success without restoring backend delivery).
-     * Reacquire is driven on the game main thread instead (see
-     * DiMainthreadFocusCheck in the message hooks); this thread
-     * only sets g_di_reacquire_req and falls back to running the
-     * cycle itself if unconsumed for >2s. */
+    /* v9: monitor + latch, NEVER Acquire from this thread.
+     * Verify real state via GetDeviceState (slot 9) with the
+     * EXACT per-device cbData and watch GetForegroundWindow vs
+     * the SetCooperativeLevel hwnd. The latch is consumed only
+     * on the game main thread (DiMainthreadFocusCheck in the
+     * message hooks); the old >2s watcher fallback stole the
+     * latch and its foreign-thread Acquire got E_ACCESSDENIED
+     * (soaks #12/#14), so it is gone - past 8500ms we only warn. */
     BOOL was_focused = TRUE;
     BOOL focus_init = FALSE;
+    BOOL wake_warned = FALSE;
 
     (void)lp;
     for (;;) {
@@ -5162,19 +5162,15 @@ static DWORD WINAPI DiWatcherThread(LPVOID lp)
         BOOL focused;
 
         Sleep(500);
-        if (g_di_reacquire_req &&
-            GetTickCount() - g_di_req_tick > 2000) {
-            DWORD req = g_di_reacquire_req;
-            char line[224];
-            char *p = line;
-            g_di_reacquire_req = 0;
-            p = Put(p, "AYODANCE_SHIM  DI latch fallback cycle req=");
-            p = PutHex(p, req);
-            p = Put(p, " (main thread did not consume in 2s)\n");
-            *p = 0;
-            LogRaw(line);
-            FlushLog();
-            DiMainthreadCycle("watcher-fallback");
+        if (g_di_reacquire_req) {
+            if (!wake_warned &&
+                GetTickCount() - g_di_req_tick > 8500) {
+                wake_warned = TRUE;
+                LogRaw("AYODANCE_SHIM  DI latch unconsumed after 8500ms (main thread not returning?)\n");
+                FlushLog();
+            }
+        } else {
+            wake_warned = FALSE;
         }
         gh = g_di_game_hwnd;
         focused = gh && (DWORD)(ULONG_PTR)DiGetForegroundWindow() == gh;
