@@ -719,6 +719,9 @@ static void InstallCrtExitHook(void)
  * and dump the message-loop exports' prologues so trampolines can be built
  * for GetMessage/PeekMessage next round.  Both are swallowed: diagnostic.
  */
+typedef void (WINAPI *pfnPostQuit)(int);
+static pfnPostQuit g_realPostQuit;
+
 static void WINAPI HookPostQuitExport(int code)
 {
     char line[160];
@@ -729,9 +732,13 @@ static void WINAPI HookPostQuitExport(int code)
     p = PutHex(p, (DWORD)code);
     p = Put(p, ") caller=");
     p = PutHex(p, caller);
-    p = Put(p, " SWALLOWED\n");
+    p = Put(p, " FORWARDED\n");
     *p = 0;
     LogRaw(line);
+    FlushLog();
+    /* Forward via the saved trampoline: swallowing WM_QUIT left
+     * manual Alt+F4 quit spinning windowless (smoke-n2000). */
+    if (g_realPostQuit) g_realPostQuit(code);
 }
 
 typedef BOOL (WINAPI *pfnDestroyWindow)(HWND);
@@ -1090,7 +1097,19 @@ static void InstallQuitHooks(void)
     HMODULE u = GetModuleHandleA("user32.dll");
 
     if (!u) return;
-    PatchExport(u, "PostQuitMessage", (void *)HookPostQuitExport);
+    {
+        void *pq = (void *)GetProcAddress(u, "PostQuitMessage");
+        void *pq_tr = MakeTrampolineVar(pq);
+        if (pq_tr) {
+            g_realPostQuit = (pfnPostQuit)pq_tr;
+            PatchExport(u, "PostQuitMessage", (void *)HookPostQuitExport);
+            LogRaw("AYODANCE_SHIM  postquit trampoline ok (forwarding)\n");
+        } else {
+            /* No trampoline: leave the export unpatched so quits work
+             * natively. NEVER fall back to the raw target address. */
+            LogRaw("AYODANCE_SHIM  postquit trampoline failed; export left unpatched\n");
+        }
+    }
     {
         void *dw = (void *)GetProcAddress(u, "DestroyWindow");
         g_realDestroyWindow = (pfnDestroyWindow)MakeTrampolineVar(dw);
@@ -1721,16 +1740,28 @@ static void InstallConnectShim(void)
 static int InsnLen(const unsigned char *c)
 {
     if (c[0] >= 0x50 && c[0] <= 0x5F) return 1;
-    if (c[0] == 0x89 || c[0] == 0x8B || c[0] == 0x8D) {
+    /* ModRM group: mov/store/load (89/8B/8D), xor (33), FF /r
+     * (push/call/jmp/inc/dec mem). mod==0 rm==5 is disp32; rm==4
+     * is SIB (disp32 iff SIB base==5: total 7 with opcode). */
+    if (c[0] == 0x89 || c[0] == 0x8B || c[0] == 0x8D || c[0] == 0x33 || c[0] == 0xFF) {
         int mod = c[1] >> 6, rm = c[1] & 7;
         if (mod == 3) return 2;
         if (mod == 1) return rm == 4 ? 4 : 3;
         if (mod == 2) return rm == 4 ? 7 : 6;
-        return 0;
+        if (rm == 5) return 6;
+        if (rm == 4) return (c[2] & 7) == 5 ? 7 : 3;
+        return 2;
     }
     if (c[0] == 0x83 && (c[1] & 0xC0) == 0xC0) return 3;
     if (c[0] == 0x81 && (c[1] & 0xC0) == 0xC0) return 6;
     if (c[0] == 0xE8 || c[0] == 0x68) return 5;
+    if (c[0] == 0x6A) return 2;                    /* push imm8 */
+    if (c[0] == 0xA1 || c[0] == 0xA3) return 5;    /* mov moffs */
+    if (c[0] == 0x64 || c[0] == 0x65) {            /* seg prefix, e.g. 64 A1 = mov eax,fs:[0] */
+        int inner = InsnLen(c + 1);
+        return inner ? inner + 1 : 0;
+    }
+    if (c[0] == 0x90) return 1;
     if (c[0] >= 0xB8 && c[0] <= 0xBF) return 5; /* mov reg,imm32 */
     if (c[0] == 0x60 || c[0] == 0x61) return 1;
     return 0;
@@ -2915,13 +2946,218 @@ static void PatchVtableSlot(void *vtbl, unsigned slot, void *hook)
 
 static void InstallSbHooks(void *sb);
 
+/* Reset-unpin pin modes (port of the Rust pin_mode/reset_unpin_*):
+ * 0=off 1=full 2=login-only (first 120s) 3=reset-unpin (default).
+ * Mode 3 pins normally until the DirectInput release-path
+ * Unacquire opens the unpin window; during the window device
+ * Releases pass through (so Audition's teardown can complete)
+ * while HELD_FLOOR_N shim AddRefs keep the refcount from reaching
+ * 0 mid-cleanup. The window closes on the next device Present,
+ * swapchain Present, or OnDeviceCreated; held refs are then
+ * released via the original Release, stopping as soon as a
+ * release returns <= 1 so a reused device can never drop 1->0.
+ * (Soaks #22-#33R: no cushion dies at the first internal release;
+ * a single held ref dies same-ms; 2000 carries the whole
+ * teardown. The underlying event is a server-disconnect
+ * shutdown, not a mid-session graphics reset.) */
+static int g_pin_mode = -1;
+static DWORD g_pin_t0;
+static volatile int g_unpin_window;
+static void *g_held_dev;
+static unsigned g_held_count;
+#define HELD_FLOOR_N 2000
+
+static int PinMode(void)
+{
+    if (g_pin_mode < 0) {
+        char buf[16];
+        DWORD n;
+        g_pin_t0 = GetTickCount();
+        n = GetEnvironmentVariableA("AYODANCE_PIN_MODE", buf, (DWORD)sizeof(buf));
+        if (n >= 3 && !strncmp(buf, "off", 3)) g_pin_mode = 0;
+        else if (n >= 10 && !strncmp(buf, "login-only", 10)) g_pin_mode = 2;
+        else if (n >= 11 && !strncmp(buf, "reset-unpin", 11)) g_pin_mode = 3;
+        else if (n >= 4 && !strncmp(buf, "full", 4)) g_pin_mode = 1;
+        else if (!EnvDefaultOn("AYODANCE_PINDEVICE", "AYODANCE_NO_PINDEVICE")) g_pin_mode = 0;
+        else g_pin_mode = 3;
+        {
+            char line[160];
+            char *p = line;
+            p = Put(p, "AYODANCE_SHIM  device pin mode=");
+            p = PutHex(p, (DWORD)g_pin_mode);
+            p = Put(p, " (0=off 1=full 2=login-only 3=reset-unpin)\n");
+            *p = 0;
+            LogRaw(line);
+        }
+    }
+    return g_pin_mode;
+}
+
+static void ResetUnpinOpen(DWORD caller)
+{
+    void *dev;
+    unsigned held_ref = 0;
+    unsigned i;
+    if (g_unpin_window) return;
+    g_unpin_window = 1;
+    dev = (void *)(ULONG_PTR)*(DWORD *)(ULONG_PTR)0x03C33CF0;
+    if (dev && !IsBadReadPtr(dev, 4)) {
+        void **vt = *(void ***)dev;
+        if (vt && !IsBadReadPtr(vt, 8) && vt[1]) {
+            typedef unsigned (WINAPI *pfnAddRefFn)(void *);
+            for (i = 0; i < HELD_FLOOR_N; i++) {
+                held_ref = ((pfnAddRefFn)vt[1])(dev);
+                g_held_count++;
+                if (!held_ref) break;
+            }
+            g_held_dev = dev;
+        }
+    }
+    {
+        char line[256];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI reset-unpin window OPEN caller=");
+        p = PutHex(p, caller);
+        p = Put(p, " held_dev=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)g_held_dev);
+        p = Put(p, " held_ref_now=");
+        p = PutHex(p, held_ref);
+        p = Put(p, " held_count=");
+        p = PutHex(p, g_held_count);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+        FlushLog();
+    }
+}
+
+static void ResetUnpinClose(const char *reason)
+{
+    if (!g_unpin_window) return;
+    g_unpin_window = 0;
+    {
+        char line[224];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI reset-unpin window CLOSED via ");
+        p = Put(p, reason);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+    if (g_held_dev && g_held_count && g_o_dev_release) {
+        void *dev = g_held_dev;
+        unsigned count = g_held_count;
+        unsigned iters = 0;
+        unsigned r = 0;
+        g_held_dev = NULL;
+        g_held_count = 0;
+        while (iters < count) {
+            r = g_o_dev_release(dev);
+            iters++;
+            if (r <= 1) break;
+        }
+        {
+            char line[256];
+            char *p = line;
+            p = Put(p, "AYODANCE_SHIM  DI reset-unpin held refs released dev=");
+            p = PutHex(p, (DWORD)(ULONG_PTR)dev);
+            p = Put(p, " iters=");
+            p = PutHex(p, iters);
+            p = Put(p, " of=");
+            p = PutHex(p, count);
+            p = Put(p, " final_ref=");
+            p = PutHex(p, r);
+            *p++ = '\n';
+            *p = 0;
+            LogRaw(line);
+        }
+    }
+    FlushLog();
+}
+
+typedef int (WINAPI *pfnDevPresent)(void *, const void *, const void *, void *, const void *);
+typedef pfnDevPresent pfnSwapPresent;
+static pfnDevPresent g_o_dev_present;
+static pfnSwapPresent g_o_swap_present;
+static void *g_patched_swap_vtbl;
+
+static int WINAPI HookDevPresent(void *self, const void *src, const void *dst,
+                                 void *hwnd_override, const void *restrict)
+{
+    int r = g_o_dev_present(self, src, dst, hwnd_override, restrict);
+    if (g_unpin_window) ResetUnpinClose("Present");
+    return r;
+}
+
+static int WINAPI HookSwapPresent(void *self, const void *src, const void *dst,
+                                  void *hwnd_override, const void *restrict)
+{
+    int r = g_o_swap_present(self, src, dst, hwnd_override, restrict);
+    if (g_unpin_window) ResetUnpinClose("SwapChainPresent");
+    return r;
+}
+
+/* Retrieve swapchain 0 via device vtable slot 14 (GetSwapChain)
+ * and patch its slot 3 (Present). The AddRef from GetSwapChain is
+ * balanced with a direct Release after patching. Wine vtable
+ * slots verified against d3d9.h: Release=2, GetSwapChain=14,
+ * Reset=16, Present=17; swapchain Present=3. */
+static void InstallSwapchainHook(void *device)
+{
+    void **vtbl;
+    void *sc = NULL;
+    void **svtbl;
+    int hr;
+    typedef int (WINAPI *pfnGetSwapChain)(void *, unsigned, void **);
+    typedef unsigned (WINAPI *pfnReleaseFn)(void *);
+    if (!device || IsBadReadPtr(device, 4)) return;
+    vtbl = *(void ***)device;
+    if (!vtbl || IsBadReadPtr(vtbl, 15 * 4) || !vtbl[14]) return;
+    hr = ((pfnGetSwapChain)vtbl[14])(device, 0, &sc);
+    if (hr < 0 || !sc || IsBadReadPtr(sc, 4)) {
+        char line[192];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  swapchain hook skip hr=");
+        p = PutHex(p, (DWORD)hr);
+        p = Put(p, " sc=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)sc);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+        return;
+    }
+    svtbl = *(void ***)sc;
+    if (!svtbl || IsBadReadPtr(svtbl, 10 * 4)) return;
+    if ((void *)svtbl == g_patched_swap_vtbl) {
+        ((pfnReleaseFn)svtbl[2])(sc);
+        return;
+    }
+    g_o_swap_present = (pfnSwapPresent)svtbl[3];
+    PatchVtableSlot(svtbl, 3, (void *)HookSwapPresent);
+    g_patched_swap_vtbl = svtbl;
+    ((pfnReleaseFn)svtbl[2])(sc);
+    {
+        char line[224];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  swapchain Present hook installed sc=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)sc);
+        p = Put(p, " hr=");
+        p = PutHex(p, (DWORD)hr);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
+}
+
 static unsigned WINAPI HookDevRelease(void *self)
 {
-    static int pin = -1;
+    int mode = PinMode();
+    int pin_active = mode == 1 ||
+                     (mode == 2 && GetTickCount() - g_pin_t0 < 120000) ||
+                     (mode == 3 && !g_unpin_window);
     unsigned r;
-    if (pin < 0)
-        pin = EnvDefaultOn("AYODANCE_PINDEVICE", "AYODANCE_NO_PINDEVICE") ? 1 : 0;
-    if (pin && self && !IsBadReadPtr(self, 4)) {
+    DWORD caller = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+    if (pin_active && self && !IsBadReadPtr(self, 4)) {
         /* Keep the d3d9 device object alive across Audition's transition
          * release-to-zero: AddRef first so the forwarded Release never
          * reaches 0.  Audition reuses the same device object afterwards
@@ -2936,6 +3172,19 @@ static unsigned WINAPI HookDevRelease(void *self)
         }
     }
     r = g_o_dev_release(self);
+    if (mode == 3 && g_unpin_window) {
+        char line[224];
+        char *p = line;
+        p = Put(p, "AYODANCE_SHIM  DI reset-unpin Release passthrough dev=");
+        p = PutHex(p, (DWORD)(ULONG_PTR)self);
+        p = Put(p, " ref=");
+        p = PutHex(p, r);
+        p = Put(p, " caller=");
+        p = PutHex(p, caller);
+        *p++ = '\n';
+        *p = 0;
+        LogRaw(line);
+    }
     if (r == 0 && !IsBadReadPtr((void *)(ULONG_PTR)0x03C33CF0, 4) &&
         *(DWORD *)(ULONG_PTR)0x03C33CF0 == (DWORD)(ULONG_PTR)self) {
         /* Audition's wrapper CreateDevice skips creation when the global is
@@ -3166,12 +3415,14 @@ static void InstallDeviceHooks(void *device)
     vtbl = *(void ***)device;
     if (!vtbl || vtbl == g_patched_dev_vtbl || IsBadReadPtr(vtbl, 105 * 4)) return;
     g_o_dev_release = (pfnDevRel)vtbl[2];
+    g_o_dev_present = (pfnDevPresent)vtbl[17];
     g_o_dev_reset = (pfnDevReset)vtbl[16];
     g_o_dev_light = (pfnDevLightEnable)vtbl[53];
     g_o_dev_csb = (pfnDevCreateSB)vtbl[59];
     g_o_dev_bsb = (pfnDevBeginSB)vtbl[60];
     g_o_dev_esb = (pfnDevEndSB)vtbl[61];
     PatchVtableSlot(vtbl, 2, (void *)HookDevRelease);
+    PatchVtableSlot(vtbl, 17, (void *)HookDevPresent);
     PatchVtableSlot(vtbl, 16, (void *)HookDevReset);
     PatchVtableSlot(vtbl, 53, (void *)HookDevLightEnable);
     PatchVtableSlot(vtbl, 59, (void *)HookDevCreateSB);
@@ -3183,12 +3434,14 @@ static void InstallDeviceHooks(void *device)
     PatchVtableSlot(vtbl, 104, (void *)HookDevSetIndices);
     g_patched_dev_vtbl = vtbl;
     OutputDebugStringA("AYODANCE_SHIM  device vtable trace hooks installed\n");
+    InstallSwapchainHook(device);
 }
 
 extern "C" void OnDeviceCreatedC(void *device)
 {
     DevTrack *d;
     if (!device) return;
+    if (g_unpin_window) ResetUnpinClose("CreateDevice");
     if (!TraceEnabled()) { InstallDeviceHooks(device); return; }
     d = FindDev(device, TRUE);
     if (d) {
@@ -4812,6 +5065,13 @@ static long WINAPI HookDiUnacquire(void *thisp)
     if (!DevVtLookup(vt, rec) || !rec[1]) return (long)0x8007000Eu;
     orig = (pfnDiAcquire)(ULONG_PTR)rec[1];
     r = orig(thisp);
+    /* Reset-unpin trigger: release-path Unacquire callers (never the
+     * per-frame loss-loop callers 0x009C5DB7/0x009C5DC2) open the
+     * window; the cushion refs are taken in ResetUnpinOpen. */
+    if (PinMode() == 3) {
+        DWORD uc = (DWORD)(ULONG_PTR)__builtin_return_address(0);
+        if (uc == 0x009C5AF0 || uc == 0x009C5B06) ResetUnpinOpen(uc);
+    }
     /* Log only real transitions: the game calls Unacquire per
      * frame while a device is lost (hundreds of S_FALSE calls). */
     {
