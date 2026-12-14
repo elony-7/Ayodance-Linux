@@ -10,8 +10,8 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 LOGDIR="${1:?usage: dev-run.sh <logdir> [ENV=VAL ...]}"; shift || true
-GAME="${AYODANCE_DIR:-/run/media/eleazar/FE2E27122E26C40D/Games/Ayodance}"
-PREFIX="${WINEPREFIX:-/home/eleazar/Faugus/Ayodance}"
+GAME="${AYODANCE_DIR:-$HOME/Games/Ayodance}"
+PREFIX="${WINEPREFIX:-$HOME/Faugus/Ayodance}"
 PROTON="${PROTONPATH:-$HOME/.local/share/Steam/compatibilitytools.d/Proton-Ayodance}"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
@@ -31,7 +31,7 @@ sleep 1
 mkdir -p "$LOGDIR" /tmp/opencode/ayodance-shim
 rm -f /tmp/opencode/ayodance-shim/shim.log
 cd "$GAME" || exit 1
-export GAMEID="${GAMEID:-faugus27585d49}"
+export GAMEID="${GAMEID:-ayodance}"
 export PROTONPATH="$PROTON"
 export WINEPREFIX="$PREFIX"
 export PROTON_USE_WINED3D="${PROTON_USE_WINED3D:-1}"
