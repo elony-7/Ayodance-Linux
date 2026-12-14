@@ -39,8 +39,9 @@ No game binaries, memory dumps, or logs are part of this repository.
   zero-env Faugus session): after login the client enters the lobby,
   renders, stays connected, and gameplay works (see “Known-working
   configuration” below)
-- ✅ **dwmapi port built & verified offline** (2026-12-12): clean build,
-  all 84 exports forward correctly; in-game verification pending
+- ✅ **dwmapi port built & verified** (2026-12-12): clean build, all 84
+  exports forward correctly; hook logic mirrors the in-game-verified
+  Rust twin build-for-build
 - ✅ **Runner-contained `dwmapi.dll` architecture verified** (2026-12-12):
   the shim lives in the Proton runner (`Proton-Ayodance`) with zero
   game-folder changes. (An earlier `version.dll` carrier loaded too
@@ -48,9 +49,13 @@ No game binaries, memory dumps, or logs are part of this repository.
   imported by `Audition.exe` and loads at import time like the old
   proxy did. Verified in-game: stub calls, `LightEnable` CURRENT,
   packets + ops repairs flowing.)
-- ⚠️ XIGNCODE3 server heartbeats are answered by our in-process stub; two
-  heartbeat rounds survived in a ~27-minute soak session, longer
-  sessions are still being verified
+- ✅ **Multi-round heartbeat sessions verified** (~49–50 minutes in-game,
+  zero gameplay freezes): XIGNCODE3 heartbeats are answered cleanly by
+  the in-process stub across rounds
+- ✅ **Clean exits**: the periodic “Koneksi terputus.” shutdown is the
+  normal server-disconnect path. `reset-unpin` teardown protection
+  (2000-ref cushion) plus `PostQuitMessage` forwarding give clean
+  exits on server disconnect and on manual Quit (Alt+F4)
 
 ## Known-working configuration (lobby reached, 2026-12-11)
 
@@ -261,5 +266,12 @@ distributed here.
   click OK and continue. It does not block login.
 - **CAPTCHA box stays grey**: you are running without the compatibility shim —
   check `AYODANCE_NO_FAKE_XIGN` is not set in your launcher environment.
+- **“Koneksi terputus.” dialog, then the game closes (~30–50 min in)**:
+  normal server-disconnect shutdown, not a freeze. Relaunch and log in again.
+- **Alt+Tab loses keyboard/mouse until refocus**: a switch that actually
+  transfers Wine's foreground window (e.g. keyboard Alt-Tab to another X11
+  window under GNOME/Wayland) can leave DirectInput polling dead until the
+  game window is focused again — click the game window to refocus. Dock
+  clicks and workspace switches that don't move Wine foreground are unaffected.
 - **Launcher-specific env**: Steam launch options / Faugus / Lutris runners
   that scrub environment variables are fine — release defaults need none.

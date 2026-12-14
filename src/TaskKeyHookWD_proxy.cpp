@@ -713,11 +713,11 @@ static void InstallCrtExitHook(void)
 
 
 /* ------------------------------------------------------------ quit path ---
- * Main returns 0 about 0.7 s after its window appears, even with the site-2
- * PostQuitMessage swallowed.  Catch every PostQuitMessage/DestroyWindow in
- * the process (export patches, so Themida-resolved imports are covered too)
- * and dump the message-loop exports' prologues so trampolines can be built
- * for GetMessage/PeekMessage next round.  Both are swallowed: diagnostic.
+ * Catch every PostQuitMessage/DestroyWindow in the process (export
+ * patches, so Themida-resolved imports are covered too). PostQuitMessage
+ * is FORWARDED via its trampoline (v0.3.12) so manual Alt+F4/Quit exits
+ * cleanly; DestroyWindow is forwarded except wined3d fake windows and
+ * nested re-entrant destroys, which stay swallowed.
  */
 typedef void (WINAPI *pfnPostQuit)(int);
 static pfnPostQuit g_realPostQuit;
