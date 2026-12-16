@@ -1,10 +1,9 @@
 # ayodance-linux
 
+Play **Audition AyoDance** (Indonesia, Megaxus) on Linux through Wine/Proton
+
 **Current Stable release: v0.3.12** (see the GitHub Release of the same
 name for pre-built binaries + checksums).
-
-Play **Audition AyoDance** (Indonesia, Megaxus) on Linux through Wine/Proton,
-without modifying the game's own files.
 
 The project ships two small, reversible changes:
 
